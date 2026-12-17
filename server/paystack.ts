@@ -59,7 +59,8 @@ export interface PaystackKeyInspection {
     | 'missing'
     | 'public_key_used'
     | 'invalid_format'
-    | 'live_mode_blocked_by_test_setting';
+    | 'live_mode_blocked_by_test_setting'
+    | 'test_key_blocked_by_live_setting';
 }
 
 export interface PaystackRuntimeDeps {
@@ -80,16 +81,26 @@ function stripWrappingQuotes(val: string): string {
   return trimmed;
 }
 
+function isPlaceholderEnvValue(val: string): boolean {
+  const cleaned = stripWrappingQuotes(val);
+  if (!cleaned) return true;
+  return /^(value\s+or\s+\$\{\{ref\}\}|my_[a-z0-9_]+|your_[a-z0-9_]+|replace_me|placeholder|changeme)$/i.test(
+    cleaned
+  );
+}
+
 function normalizePaystackSecretCandidate(val?: string): string {
   if (typeof val !== 'string') return '';
   let cleaned = stripWrappingQuotes(val);
+  if (isPlaceholderEnvValue(cleaned)) return '';
   if (/^PAYSTACK_SECRET_KEY\s*=/i.test(cleaned)) {
     cleaned = stripWrappingQuotes(cleaned.replace(/^PAYSTACK_SECRET_KEY\s*=/i, ''));
   }
   if (/^Bearer\s+/i.test(cleaned)) {
     cleaned = stripWrappingQuotes(cleaned.replace(/^Bearer\s+/i, ''));
   }
-  return cleaned.replace(/\s+/g, '').trim();
+  cleaned = cleaned.replace(/\s+/g, '').trim();
+  return isPlaceholderEnvValue(cleaned) ? '' : cleaned;
 }
 
 export function isPaystackSecretValue(val?: string): boolean {
@@ -139,6 +150,13 @@ export function inspectPaystackSecretKey(
       reason: 'live_mode_blocked_by_test_setting',
     };
   }
+  if (configuredMode === 'live' && mode === 'test') {
+    return {
+      configured: false,
+      mode: 'unconfigured',
+      reason: 'test_key_blocked_by_live_setting',
+    };
+  }
 
   return {
     configured: true,
@@ -169,24 +187,38 @@ export function kesToSubunits(amountKes: number): number {
 
 export function getSafeAppOrigin(req: Pick<Request, 'headers' | 'protocol'>): string {
   const configured = process.env.APP_URL ? stripWrappingQuotes(process.env.APP_URL) : '';
-  if (configured && /^https?:\/\//i.test(configured)) {
+  if (configured && !isPlaceholderEnvValue(configured) && /^https?:\/\//i.test(configured)) {
     try {
       const parsed = new URL(configured);
       if (parsed.hostname && parsed.hostname !== '0.0.0.0') {
         return parsed.origin;
       }
     } catch {
-      // fall through to request headers
+      // fall through to request headers or Railway domain
     }
   }
+
+  const railwayRaw =
+    process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || '';
+  const railwayCleaned = stripWrappingQuotes(railwayRaw).replace(/^https?:\/\//i, '').split('/')[0].trim();
 
   const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
     .split(',')[0]
     .trim()
     .toLowerCase();
-  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
     .split(',')[0]
     .trim();
+
+  if (rawHost && !rawHost.startsWith('0.0.0.0') && (!rawHost.startsWith('localhost') || !railwayCleaned)) {
+    const safeProto = protoHeader === 'https' ? 'https' : 'http';
+    return `${safeProto}://${rawHost}`;
+  }
+
+  if (railwayCleaned && !isPlaceholderEnvValue(railwayCleaned) && railwayCleaned !== '0.0.0.0') {
+    return `https://${railwayCleaned}`;
+  }
+
   const normalizedHost = rawHost.startsWith('0.0.0.0')
     ? rawHost.replace('0.0.0.0', 'localhost')
     : rawHost || 'localhost:3000';
@@ -301,6 +333,8 @@ export async function initializePaystackCheckout(
         ? 'PAYSTACK_SECRET_KEY is currently set to a public key (pk_...). Replace it with your Paystack secret key (sk_test_... or sk_live_...).'
         : keyInfo.reason === 'live_mode_blocked_by_test_setting'
         ? 'Live Paystack key blocked while PAYSTACK_MODE=test is active. Use a sk_test_ secret key for testing.'
+        : keyInfo.reason === 'test_key_blocked_by_live_setting'
+        ? 'Test Paystack key blocked while PAYSTACK_MODE=live is active. Use a sk_live_ secret key or switch PAYSTACK_MODE=test.'
         : keyInfo.reason === 'invalid_format'
         ? 'PAYSTACK_SECRET_KEY format is invalid. Expected a Paystack secret key starting with sk_test_ or sk_live_.'
         : 'Paystack secret key is not configured on the server. Add PAYSTACK_SECRET_KEY to environment secrets to initiate checkout.';
@@ -673,7 +707,13 @@ export async function verifyAndSettlePaystackReference(
         configured: false,
         verified: false,
         mode: keyInfo.mode,
-        error: 'Paystack verification is unavailable until a valid PAYSTACK_SECRET_KEY is configured.',
+        reason: keyInfo.reason,
+        error:
+          keyInfo.reason === 'test_key_blocked_by_live_setting'
+            ? 'Test Paystack key blocked while PAYSTACK_MODE=live is active.'
+            : keyInfo.reason === 'live_mode_blocked_by_test_setting'
+            ? 'Live Paystack key blocked while PAYSTACK_MODE=test is active.'
+            : 'Paystack verification is unavailable until a valid PAYSTACK_SECRET_KEY is configured.',
       },
     };
   }

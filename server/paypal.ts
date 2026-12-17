@@ -74,6 +74,20 @@ function stripWrappingQuotes(val: string): string {
   return trimmed;
 }
 
+function isPlaceholderCredential(val: string): boolean {
+  const cleaned = stripWrappingQuotes(val);
+  if (!cleaned) return true;
+  return /^(value\s+or\s+\$\{\{ref\}\}|my_[a-z0-9_]+|your_[a-z0-9_]+|replace_me|placeholder|changeme)$/i.test(
+    cleaned
+  );
+}
+
+function cleanPayPalEnvValue(val?: string): string {
+  if (typeof val !== 'string') return '';
+  const cleaned = stripWrappingQuotes(val);
+  return isPlaceholderCredential(cleaned) ? '' : cleaned;
+}
+
 export function isTrustedPayPalUrl(rawUrl?: string): boolean {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
@@ -91,7 +105,8 @@ export function inspectPayPalConfig(
 ): PayPalConfigInspection {
   const explicitMode = (env.PAYPAL_MODE || '').trim().toLowerCase();
   const hasSandboxOverride = Boolean(
-    env.PAYPAL_SANDBOX_CLIENT_ID?.trim() && env.PAYPAL_SANDBOX_CLIENT_SECRET?.trim()
+    cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_ID) &&
+      cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_SECRET)
   );
   const resolvedMode: 'sandbox' | 'live' =
     explicitMode === 'live'
@@ -104,20 +119,20 @@ export function inspectPayPalConfig(
 
   const rawClientId =
     resolvedMode === 'live'
-      ? env.PAYPAL_LIVE_CLIENT_ID || env.PAYPAL_CLIENT_ID || ''
-      : env.PAYPAL_SANDBOX_CLIENT_ID || env.PAYPAL_CLIENT_ID || '';
+      ? cleanPayPalEnvValue(env.PAYPAL_LIVE_CLIENT_ID) || cleanPayPalEnvValue(env.PAYPAL_CLIENT_ID)
+      : cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_ID) || cleanPayPalEnvValue(env.PAYPAL_CLIENT_ID);
   const rawClientSecret =
     resolvedMode === 'live'
-      ? env.PAYPAL_LIVE_CLIENT_SECRET || env.PAYPAL_CLIENT_SECRET || ''
-      : env.PAYPAL_SANDBOX_CLIENT_SECRET || env.PAYPAL_CLIENT_SECRET || '';
+      ? cleanPayPalEnvValue(env.PAYPAL_LIVE_CLIENT_SECRET) || cleanPayPalEnvValue(env.PAYPAL_CLIENT_SECRET)
+      : cleanPayPalEnvValue(env.PAYPAL_SANDBOX_CLIENT_SECRET) || cleanPayPalEnvValue(env.PAYPAL_CLIENT_SECRET);
   const rawWebhookId =
     resolvedMode === 'live'
-      ? env.PAYPAL_LIVE_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID || ''
-      : env.PAYPAL_SANDBOX_WEBHOOK_ID || env.PAYPAL_WEBHOOK_ID || '';
+      ? cleanPayPalEnvValue(env.PAYPAL_LIVE_WEBHOOK_ID) || cleanPayPalEnvValue(env.PAYPAL_WEBHOOK_ID)
+      : cleanPayPalEnvValue(env.PAYPAL_SANDBOX_WEBHOOK_ID) || cleanPayPalEnvValue(env.PAYPAL_WEBHOOK_ID);
 
-  const clientId = rawClientId ? stripWrappingQuotes(rawClientId) : '';
-  const clientSecret = rawClientSecret ? stripWrappingQuotes(rawClientSecret) : '';
-  const webhookId = rawWebhookId ? stripWrappingQuotes(rawWebhookId) : '';
+  const clientId = rawClientId;
+  const clientSecret = rawClientSecret;
+  const webhookId = rawWebhookId;
 
   const keyMismatch =
     isPaystackAnyKeyValue(clientId) || isPaystackAnyKeyValue(clientSecret);
@@ -849,7 +864,7 @@ export async function captureAndSettlePayPalOrder(
     !Number.isFinite(usdAmount) ||
     usdAmount <= 0 ||
     settledCurrency !== PAYPAL_CURRENCY ||
-    (existingTx && Math.round(usdAmount * 100) + 1 < Math.round(existingTx.usdAmount * 100))
+    (existingTx && Math.round(usdAmount * 100) < Math.round(existingTx.usdAmount * 100))
   ) {
     if (existingTx && !existingTx.processed) {
       markPaymentTransactionStatus({
@@ -1164,7 +1179,7 @@ export async function processPayPalWebhook(
         Number.isFinite(webhookAmountUsd) &&
         webhookAmountUsd > 0 &&
         currency === PAYPAL_CURRENCY &&
-        (!existingTx || Math.round(webhookAmountUsd * 100) + 1 >= Math.round(existingTx.usdAmount * 100))
+        (!existingTx || Math.round(webhookAmountUsd * 100) >= Math.round(existingTx.usdAmount * 100))
       ) {
         const pkgId = existingTx?.packageId || (typeof metadata.p === 'string' ? metadata.p : '');
         const isSubscription = existingTx?.kind === 'subscription' || metadata.k === 's';

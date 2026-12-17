@@ -4579,6 +4579,16 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
+  app.get('/api/payments/paystack/health', (_req: Request, res: Response) => {
+    const keyInfo = inspectPaystackSecretKey();
+    res.status(200).type('application/json').json({
+      configured: keyInfo.configured,
+      mode: keyInfo.mode,
+      reason: keyInfo.reason,
+      transfersEnabled: isPaystackTransfersEnabled(),
+    });
+  });
+
   // Real PayPal Orders v2 Checkout Initialization (Server-Side Only)
   app.get('/api/payments/paypal/health', async (_req: Request, res: Response) => {
     const report = await diagnosePayPalGatewayHealth();
