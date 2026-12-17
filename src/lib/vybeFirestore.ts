@@ -1345,12 +1345,12 @@ export function subscribeToUserMessagesInFirestore(
   const qReceived = query(
     collection(db, 'messages'),
     where('recipientUid', '==', uid),
-    limit(100)
+    limit(300)
   );
   const qSent = query(
     collection(db, 'messages'),
     where('senderUid', '==', uid),
-    limit(100)
+    limit(300)
   );
 
   const unsubReceived = onSnapshot(
@@ -2186,4 +2186,64 @@ export async function syncAdminDemoCreditsToFirestore(
 
   return latestWallet;
 }
+
+export async function syncPresenceToFirestore(
+  uid: string,
+  online: boolean
+): Promise<void> {
+  if (!isLikelyFirebaseUid(uid) || auth.currentUser?.uid !== uid) return;
+  try {
+    await setDoc(
+      doc(db, 'presence', uid),
+      {
+        uid,
+        online: Boolean(online),
+        lastSeenAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+  } catch {
+    // Primary real-time presence lives on Express WebSocket + SQLite; ignore silent fallback errors
+  }
+}
+
+export function subscribeToPresenceInFirestore(
+  uids: string[],
+  onUpdate: (updates: Record<string, { online: boolean; lastSeenAt?: string }>) => void,
+  ttlMs = 35_000
+): () => void {
+  const uniqueUids = Array.from(
+    new Set(uids.map((id) => id.trim()).filter((id) => isLikelyFirebaseUid(id)))
+  ).slice(0, 25);
+  if (uniqueUids.length === 0 || !auth.currentUser) {
+    return () => {};
+  }
+  const unsubs = uniqueUids.map((targetUid) =>
+    onSnapshot(
+      doc(db, 'presence', targetUid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data();
+        const ts = data.lastSeenAt instanceof Timestamp ? data.lastSeenAt.toMillis() : 0;
+        const isFresh = ts > 0 && Date.now() - ts <= ttlMs;
+        onUpdate({
+          [targetUid]: {
+            online: Boolean(data.online) && isFresh,
+            ...(ts > 0 ? { lastSeenAt: new Date(ts).toISOString() } : {}),
+          },
+        });
+      },
+      () => {
+        // Ignore offline/permission race
+      }
+    )
+  );
+  return () => {
+    for (const unsub of unsubs) {
+      unsub();
+    }
+  };
+}
+
 

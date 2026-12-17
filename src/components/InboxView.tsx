@@ -119,6 +119,20 @@ function getSafeMediaHref(url?: string): string | null {
   return null;
 }
 
+function formatRelativeLastSeen(iso?: string): string {
+  if (!iso) return 'Offline';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 'Offline';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d ago`;
+}
+
 function useResolvedPrivateMedia(params: {
   mediaUrl?: string;
   uid?: string | null;
@@ -507,6 +521,10 @@ interface InboxViewProps {
   onSendGiftToUser?: (target: { handle: string; name?: string }) => void;
   systemPermission?: NotificationPermission | 'unsupported';
   onSyncSystemNotifications?: () => void;
+  selfOnline?: boolean;
+  selfInvisible?: boolean;
+  onTogglePresenceVisibility?: () => void;
+  presenceMap?: Record<string, { online: boolean; lastSeenAt?: string }>;
 }
 
 const INITIAL_STATUS_CREATORS: StatusCreator[] = [
@@ -612,6 +630,10 @@ export function InboxView({
   onSendGiftToUser,
   systemPermission = 'default',
   onSyncSystemNotifications,
+  selfOnline = false,
+  selfInvisible = false,
+  onTogglePresenceVisibility,
+  presenceMap = {},
 }: InboxViewProps) {
   const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
   const showPremiumBadge =
@@ -654,7 +676,6 @@ export function InboxView({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const [activeStatusOnline, setActiveStatusOnline] = useState(true);
   const [replyText, setReplyText] = useState('');
 
   // Media / Document Picker & Upload State
@@ -1096,6 +1117,19 @@ export function InboxView({
   };
 
   const activeThread = threads.find((t) => t.id === selectedThreadId) ?? null;
+
+  const resolveThreadPresence = (thread: DirectMessageThread) => {
+    if (thread.isGroup) {
+      return { online: false, lastSeenAt: undefined as string | undefined };
+    }
+    const live = thread.peerUid ? presenceMap[thread.peerUid] : undefined;
+    return {
+      online: live ? Boolean(live.online) : Boolean(thread.isOnline),
+      lastSeenAt: live?.lastSeenAt || thread.lastSeenAt,
+    };
+  };
+
+  const activePresence = activeThread ? resolveThreadPresence(activeThread) : null;
 
   const [peerKeyBundle, setPeerKeyBundle] = useState<PeerE2eeKeyBundle | null>(null);
   const [safetyNumber, setSafetyNumber] = useState<string | null>(null);
@@ -1690,8 +1724,23 @@ export function InboxView({
                     </div>
                   </div>
                 )}
-                {activeThread.isOnline && (
-                  <span className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-vybeCyan border-2 border-surface" />
+                {!activeThread.isGroup && activePresence && (
+                  <span
+                    aria-label={activePresence.online ? 'Online' : 'Offline'}
+                    data-presence={activePresence.online ? 'online' : 'offline'}
+                    title={
+                      activePresence.online
+                        ? 'Online now'
+                        : activePresence.lastSeenAt
+                        ? `Offline · Last seen ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
+                        : 'Offline'
+                    }
+                    className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-surface ${
+                      activePresence.online
+                        ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                        : 'bg-zinc-500'
+                    }`}
+                  />
                 )}
               </div>
 
@@ -1713,10 +1762,29 @@ export function InboxView({
                       />
                     )}
                 </div>
-                <div className="flex items-center gap-1 text-[11px] text-zinc-400 truncate">
+                <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate">
+                  {!activeThread.isGroup && activePresence && (
+                    <span
+                      className={`inline-flex items-center gap-1 shrink-0 font-semibold ${
+                        activePresence.online ? 'text-blue-400' : 'text-zinc-500'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          activePresence.online ? 'bg-blue-500' : 'bg-zinc-500'
+                        }`}
+                      />
+                      <span>
+                        {activePresence.online
+                          ? 'Active now'
+                          : activePresence.lastSeenAt
+                          ? `Offline · ${formatRelativeLastSeen(activePresence.lastSeenAt)}`
+                          : 'Offline'}
+                      </span>
+                    </span>
+                  )}
                   <span className="truncate">
-                    {activeThread.isOnline ? 'Active now · ' : ''}
-                    {activeThread.handle}
+                    {!activeThread.isGroup ? `· ${activeThread.handle}` : activeThread.handle}
                   </span>
                   {!activeThread.isGroup &&
                     (activeThread.isOfficialAccount ||
@@ -2750,7 +2818,14 @@ export function InboxView({
             {items.map((n) => (
               <div
                 key={n.id}
-                className="py-3.5 flex items-center justify-between gap-3"
+                onClick={() => {
+                  if (n.threadId) {
+                    handleOpenThread(n.threadId);
+                  }
+                }}
+                className={`py-3.5 flex items-center justify-between gap-3 ${
+                  n.threadId ? 'cursor-pointer hover:bg-white/[0.03] px-1 rounded-xl transition' : ''
+                }`}
               >
                 <p
                   className={`text-xs leading-relaxed ${
@@ -2764,7 +2839,7 @@ export function InboxView({
                     {n.time}
                   </span>
                   {n.unread && (
-                    <span className="w-2 h-2 rounded-full bg-vybeCyan" />
+                    <span className="w-2 h-2 rounded-full bg-blue-500" />
                   )}
                 </div>
               </div>
@@ -2792,9 +2867,15 @@ export function InboxView({
 
           <button
             type="button"
-            onClick={() => setActiveStatusOnline((s) => !s)}
+            onClick={() => onTogglePresenceVisibility?.()}
             className="flex items-center gap-2 cursor-pointer group"
-            title="Toggle active status"
+            title={
+              selfInvisible
+                ? 'Your active status is hidden (Offline). Tap to appear online.'
+                : selfOnline
+                ? 'Active now (visible to contacts). Tap to go invisible.'
+                : 'Connecting...'
+            }
           >
             <span className="font-display font-extrabold text-lg text-white">
               Inbox
@@ -2802,12 +2883,18 @@ export function InboxView({
             {showPremiumBadge && (
               <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
             )}
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-card border border-white/10">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-card border border-white/10">
               <span
+                data-self-presence={selfOnline && !selfInvisible ? 'online' : 'offline'}
                 className={`w-2.5 h-2.5 rounded-full ${
-                  activeStatusOnline ? 'bg-vybeCyan' : 'bg-zinc-500'
+                  selfOnline && !selfInvisible
+                    ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                    : 'bg-zinc-500'
                 }`}
               />
+              <span className="text-[10px] font-semibold text-zinc-300">
+                {selfOnline && !selfInvisible ? 'Active' : 'Offline'}
+              </span>
               <ChevronDown className="w-3 h-3 text-zinc-300" />
             </span>
           </button>
@@ -2991,7 +3078,15 @@ export function InboxView({
               No conversations found.
             </div>
           ) : (
-            visibleThreads.map((thread) => (
+            visibleThreads.map((thread) => {
+              const peerPresence = resolveThreadPresence(thread);
+              const rowUnread =
+                typeof thread.unreadCount === 'number'
+                  ? thread.unreadCount
+                  : thread.unread
+                  ? 1
+                  : 0;
+              return (
               <div
                 key={thread.id}
                 onClick={() => {
@@ -3025,7 +3120,7 @@ export function InboxView({
                 className="w-full py-2.5 px-1 rounded-2xl hover:bg-white/[0.03] active:bg-white/[0.06] flex items-center justify-between gap-3 transition cursor-pointer select-none"
               >
                 <div className="flex items-center gap-3.5 min-w-0">
-                  {/* Avatar + Online Green Dot */}
+                  {/* Avatar + Blue/Grey Online Presence Dot */}
                   <div className="relative w-12 h-12 rounded-full shrink-0">
                     {thread.avatarUrl ? (
                       <img
@@ -3042,10 +3137,22 @@ export function InboxView({
                         )}
                       </div>
                     )}
-                    {thread.isOnline && (
+                    {!thread.isGroup && (
                       <span
-                        aria-label="Online"
-                        className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-vybeCyan border-[2.5px] border-obsidian"
+                        aria-label={peerPresence.online ? 'Online' : 'Offline'}
+                        data-presence={peerPresence.online ? 'online' : 'offline'}
+                        title={
+                          peerPresence.online
+                            ? 'Online now'
+                            : peerPresence.lastSeenAt
+                            ? `Offline · Last seen ${formatRelativeLastSeen(peerPresence.lastSeenAt)}`
+                            : 'Offline'
+                        }
+                        className={`absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full border-[2.5px] border-obsidian ${
+                          peerPresence.online
+                            ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.75)]'
+                            : 'bg-zinc-500'
+                        }`}
                       />
                     )}
                   </div>
@@ -3055,7 +3162,7 @@ export function InboxView({
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span
                         className={`text-[15px] truncate ${
-                          thread.unread
+                          rowUnread > 0
                             ? 'font-bold text-white'
                             : 'font-semibold text-zinc-100'
                         }`}
@@ -3082,7 +3189,7 @@ export function InboxView({
                     </div>
                     <p
                       className={`text-xs truncate mt-0.5 ${
-                        thread.unread ? 'text-zinc-200 font-medium' : 'text-zinc-400'
+                        rowUnread > 0 ? 'text-white font-semibold' : 'text-zinc-400'
                       }`}
                     >
                       {thread.preview}
@@ -3091,8 +3198,17 @@ export function InboxView({
                   </div>
                 </div>
 
-                {/* Right Quick Action: Say Hi Wave OR Camera */}
+                {/* Right Unread Count + Quick Action */}
                 <div className="flex items-center gap-2 shrink-0">
+                  {rowUnread > 0 && (
+                    <span
+                      aria-label={`${rowUnread} unread messages`}
+                      data-unread-count={rowUnread}
+                      className="min-w-[20px] h-[20px] px-1.5 rounded-full bg-vybePink text-white text-[10px] font-extrabold leading-none flex items-center justify-center shadow-[0_0_10px_rgba(255,46,147,0.45)] tabular-nums"
+                    >
+                      {rowUnread > 99 ? '99+' : rowUnread}
+                    </span>
+                  )}
                   {thread.needsWave ? (
                     <button
                       type="button"
@@ -3120,7 +3236,8 @@ export function InboxView({
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

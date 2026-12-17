@@ -116,6 +116,13 @@ import {
   ensureAuthPersistence,
   ensureFirestoreAuthTokenReady,
 } from './lib/firebase';
+import {
+  getBrowserNotificationPermission,
+  registerFcmAndSyncToken,
+  showSystemMessageNotification,
+  subscribeForegroundFcmMessages,
+  unregisterFcmToken,
+} from './lib/notifications';
 import { formatFirebaseAuthError } from './lib/authErrors';
 import {
   isOfficialVybeAccount,
@@ -153,9 +160,11 @@ import {
   spendDiscoverCoinsInFirestore,
   startLiveStreamInFirestore,
   submitWithdrawalToFirestore,
+  subscribeToPresenceInFirestore,
   subscribeToUserMessagesInFirestore,
   subscribeToUserWallet,
   syncAdminDemoCreditsToFirestore,
+  syncPresenceToFirestore,
   updatePrivatePreferencesInFirestore,
   updatePublicProfileInFirestore,
   updateVideoMetricsIfRemote,
@@ -606,6 +615,35 @@ export default function App() {
   const clientSessionIdRef = useRef<string>(
     `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   );
+  const tabSessionIdRef = useRef<string>(
+    `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const lastAuthTokenRef = useRef<string | null>(null);
+  const [presenceMap, setPresenceMap] = useState<
+    Record<string, { online: boolean; lastSeenAt?: string }>
+  >({});
+  const presenceMapRef = useRef<Record<string, { online: boolean; lastSeenAt?: string }>>({});
+  const [selfPresenceInvisible, setSelfPresenceInvisible] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vybe_presence_invisible_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const selfPresenceInvisibleRef = useRef(selfPresenceInvisible);
+  useEffect(() => {
+    selfPresenceInvisibleRef.current = selfPresenceInvisible;
+  }, [selfPresenceInvisible]);
+  const [inAppNotifBanner, setInAppNotifBanner] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    avatarUrl?: string;
+    initials: string;
+    threadId?: string;
+  } | null>(null);
+  const inAppNotifTimerRef = useRef<number | null>(null);
+  const notifiedMessageKeysRef = useRef<Set<string>>(new Set());
   const inFlightGiftSendRef = useRef<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -746,16 +784,188 @@ export default function App() {
   );
 
   const pushSystemOsNotification = useCallback(
-    (title: string, body: string, tag?: string) => {
-      if (typeof window === 'undefined' || !('Notification' in window)) return;
-      if (Notification.permission !== 'granted') return;
+    (title: string, body: string, tag?: string, threadId?: string) => {
+      const dedupKey = tag || `${title}:${body}`;
+      showSystemMessageNotification({
+        dedupKey,
+        title,
+        body,
+        threadId,
+        onClick: threadId
+          ? () => {
+              setPendingInboxThread({ threadId, seq: Date.now() });
+              setActiveSection('inbox');
+            }
+          : undefined,
+      });
+    },
+    []
+  );
+
+  const showInAppMessageBanner = useCallback(
+    (params: {
+      dedupKey: string;
+      title: string;
+      body: string;
+      avatarUrl?: string;
+      initials?: string;
+      threadId?: string;
+      openOnDevice?: boolean;
+    }) => {
+      if (!params.dedupKey || notifiedMessageKeysRef.current.has(params.dedupKey)) {
+        return;
+      }
+      notifiedMessageKeysRef.current.add(params.dedupKey);
+      if (notifiedMessageKeysRef.current.size > 400) {
+        const oldest = notifiedMessageKeysRef.current.values().next().value;
+        if (oldest) notifiedMessageKeysRef.current.delete(oldest);
+      }
+
+      const viewingSameThread =
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        activeSectionRef.current === 'inbox' &&
+        Boolean(params.threadId && activeInboxThreadIdRef.current === params.threadId);
+      if (viewingSameThread) return;
+
+      setInAppNotifBanner({
+        id: params.dedupKey,
+        title: params.title,
+        body: params.body,
+        avatarUrl: params.avatarUrl,
+        initials: params.initials || getInitials(params.title || 'VC'),
+        threadId: params.threadId,
+      });
+      if (inAppNotifTimerRef.current) window.clearTimeout(inAppNotifTimerRef.current);
+      inAppNotifTimerRef.current = window.setTimeout(() => {
+        setInAppNotifBanner((cur) => (cur?.id === params.dedupKey ? null : cur));
+      }, 4800);
+
+      if (params.openOnDevice !== false) {
+        pushSystemOsNotification(params.title, params.body, params.dedupKey, params.threadId);
+      }
+    },
+    [pushSystemOsNotification]
+  );
+
+  const applyPresenceUpdates = useCallback(
+    (updates: Record<string, { online: boolean; lastSeenAt?: string }>) => {
+      const entries = Object.entries(updates);
+      if (entries.length === 0) return;
+      presenceMapRef.current = { ...presenceMapRef.current, ...updates };
+      setPresenceMap((prev) => ({ ...prev, ...updates }));
+      setThreads((prev) =>
+        prev.map((t) => {
+          if (t.isGroup || !t.peerUid) return t;
+          const nextStatus = updates[t.peerUid];
+          if (!nextStatus) return t;
+          return {
+            ...t,
+            isOnline: Boolean(nextStatus.online),
+            ...(nextStatus.lastSeenAt ? { lastSeenAt: nextStatus.lastSeenAt } : {}),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const hydrateUserNotifications = useCallback(
+    async (authUser: FirebaseUser | null = auth.currentUser) => {
+      if (!authUser) return;
       try {
-        new Notification(title, { body, tag });
+        const token = await authUser.getIdToken();
+        lastAuthTokenRef.current = token;
+        const res = await fetch('/api/notifications?limit=80', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          notifications?: Array<{
+            id: string;
+            kind: 'dm' | 'social' | 'gift' | 'system' | 'security';
+            senderUid?: string;
+            senderHandle?: string;
+            senderName?: string;
+            senderAvatarUrl?: string;
+            threadId?: string;
+            sourceMessageId?: string;
+            title?: string;
+            body?: string;
+            read: boolean;
+            createdAt: string;
+          }>;
+        };
+        if (!Array.isArray(data.notifications)) return;
+        const mapped: InboxNotification[] = data.notifications.map((n, idx) => {
+          const ms = Date.parse(n.createdAt) || Date.now() - idx;
+          return {
+            id: Math.abs(
+              n.id.split('').reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0)
+            ) || ms + idx,
+            serverId: n.id,
+            category: n.kind === 'dm' || n.kind === 'gift' || n.kind === 'security' || n.kind === 'system' ? n.kind : 'social',
+            text: n.senderName && n.kind === 'dm' ? `${n.senderName}: ${n.body || ''}` : n.body || n.title || 'New notification',
+            time: new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            unread: !n.read,
+            threadId: n.threadId,
+            messageId: n.sourceMessageId,
+            senderUid: n.senderUid,
+            senderHandle: n.senderHandle,
+            senderName: n.senderName,
+            senderAvatarUrl: n.senderAvatarUrl,
+            createdAtMs: ms,
+          };
+        });
+        setNotifications((prev) => {
+          const serverKeySet = new Set(mapped.map((m) => m.serverId || String(m.id)));
+          const localOnly = prev.filter(
+            (n) => !n.serverId && n.id > 1000 && !serverKeySet.has(String(n.id))
+          );
+          const merged = [...mapped, ...localOnly];
+          merged.sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+          return merged.slice(0, 120);
+        });
       } catch {
-        // Ignore browsers blocking direct Notification constructor inside restricted contexts
+        // Optional offline fallback
       }
     },
     []
+  );
+
+  const hydrateThreadsPresence = useCallback(
+    async (authUser: FirebaseUser | null = auth.currentUser, explicitUids?: string[]) => {
+      if (!authUser) return;
+      const uids = Array.from(
+        new Set(
+          (
+            explicitUids ||
+            threadsRef.current
+              .filter((t) => !t.isGroup && isLikelyFirebaseUid(t.peerUid))
+              .map((t) => t.peerUid!)
+          ).filter((id) => isLikelyFirebaseUid(id))
+        )
+      ).slice(0, 100);
+      if (uids.length === 0) return;
+      try {
+        const token = await authUser.getIdToken();
+        lastAuthTokenRef.current = token;
+        const res = await fetch(
+          `/api/presence?uids=${encodeURIComponent(uids.join(','))}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          presence?: Record<string, { online: boolean; lastSeenAt?: string }>;
+        };
+        if (data.presence) {
+          applyPresenceUpdates(data.presence);
+        }
+      } catch {
+        // Optional offline fallback
+      }
+    },
+    [applyPresenceUpdates]
   );
 
   const syncSystemNotifications = useCallback(
@@ -765,7 +975,12 @@ export default function App() {
           ? Notification.permission
           : 'unsupported';
 
-      if (
+      if (requestPermissionPrompt && fbUser) {
+        const pushRes = await registerFcmAndSyncToken(() => fbUser.getIdToken(), {
+          requestPermission: true,
+        });
+        permission = pushRes.status;
+      } else if (
         requestPermissionPrompt &&
         typeof window !== 'undefined' &&
         'Notification' in window &&
@@ -778,6 +993,10 @@ export default function App() {
         }
       }
       setSystemNotifPermission(permission);
+
+      if (fbUser) {
+        await hydrateUserNotifications(fbUser);
+      }
 
       try {
         const res = await fetch('/api/system-notifications');
@@ -792,14 +1011,6 @@ export default function App() {
               const fresh = incoming.filter((n) => !existingIds.has(n.id));
               return fresh.length > 0 ? [...fresh, ...prev] : prev;
             });
-            const topAlert = incoming[0];
-            if (permission === 'granted' && topAlert) {
-              pushSystemOsNotification(
-                'VYBE CONNECT · System Notification',
-                topAlert.text,
-                String(topAlert.id)
-              );
-            }
           }
         }
       } catch {
@@ -807,14 +1018,14 @@ export default function App() {
       }
 
       if (permission === 'granted') {
-        showToast('Receiving live notifications from the system', '🔔');
+        showToast('Live message & system notifications enabled', '🔔');
       } else if (permission === 'denied') {
-        showToast('System notifications opened (allow alerts in browser settings)', '🔔');
+        showToast('Notifications blocked in browser settings', '🔔');
       } else {
-        showToast('System notifications synced', '🔔');
+        showToast('Notifications synced', '🔔');
       }
     },
-    [pushSystemOsNotification, showToast]
+    [fbUser, hydrateUserNotifications, showToast]
   );
 
   const handleOpenSystemNotifications = useCallback(() => {
@@ -964,6 +1175,7 @@ export default function App() {
             const isOfficial = Boolean(
               isLikelyFirebaseUid(peerUid) && isOfficialVybeAccount({ uid: peerUid })
             );
+            const livePresence = peerUid ? presenceMapRef.current[peerUid] : undefined;
             thread = {
               id: canonicalId,
               peerUid,
@@ -971,11 +1183,14 @@ export default function App() {
               name: cleanDisplay,
               initials: getInitials(cleanDisplay || 'VC'),
               isGroup,
+              isOnline: Boolean(livePresence?.online),
+              lastSeenAt: livePresence?.lastSeenAt,
               verified: isOfficial,
               isOfficialAccount: isOfficial,
               preview: '',
               time: 'Saved',
               unread: false,
+              unreadCount: 0,
               lastActivityMs: 0,
               messages: [],
             };
@@ -987,6 +1202,10 @@ export default function App() {
             }
             if (peerUid && !isLikelyFirebaseUid(thread.peerUid)) {
               thread.peerUid = peerUid;
+            }
+            if (peerUid && presenceMapRef.current[peerUid]) {
+              thread.isOnline = Boolean(presenceMapRef.current[peerUid].online);
+              thread.lastSeenAt = presenceMapRef.current[peerUid].lastSeenAt || thread.lastSeenAt;
             }
             if (peerUid && isOfficialVybeAccount({ uid: peerUid })) {
               thread.verified = true;
@@ -1117,11 +1336,22 @@ export default function App() {
           );
           const last = sortedMsgs[sortedMsgs.length - 1];
           const lastMs = last.createdAtMs ?? t.lastActivityMs ?? 0;
-          const hasUnreadIncoming = !t.isGroup
-            ? sortedMsgs.some((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read')
-            : t.unread;
+          const computedUnreadCount = !t.isGroup
+            ? sortedMsgs.filter((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read').length
+            : t.unread
+              ? Math.max(1, t.unreadCount ?? 1)
+              : 0;
+          const hasUnreadIncoming = computedUnreadCount > 0;
           return {
             ...t,
+            isOnline:
+              !t.isGroup && t.peerUid && presenceMapRef.current[t.peerUid]
+                ? Boolean(presenceMapRef.current[t.peerUid].online)
+                : Boolean(t.isOnline),
+            lastSeenAt:
+              !t.isGroup && t.peerUid && presenceMapRef.current[t.peerUid]?.lastSeenAt
+                ? presenceMapRef.current[t.peerUid].lastSeenAt
+                : t.lastSeenAt,
             messages: sortedMsgs,
             preview: buildDmPreviewLabel(
               last.messageType,
@@ -1133,6 +1363,7 @@ export default function App() {
             lastActivityMs: lastMs,
             needsWave: false,
             unread: hasUnreadIncoming,
+            unreadCount: computedUnreadCount,
           };
         });
 
@@ -2574,6 +2805,10 @@ export default function App() {
         setPendingInboxThread(null);
         setActiveInboxThreadId(null);
         unresolvedPeerKeysRef.current.clear();
+        presenceMapRef.current = {};
+        setPresenceMap({});
+        notifiedMessageKeysRef.current.clear();
+        setInAppNotifBanner(null);
       }
       unsubWalletRef.current?.();
       unsubWalletRef.current = null;
@@ -2581,9 +2816,11 @@ export default function App() {
       setAuthInitialized(true);
       if (currentUser) {
         setGuestViewingLegal(false);
+        setNotifications([]);
       }
 
       if (!currentUser) {
+        lastAuthTokenRef.current = null;
         walletSyncRef.current.reset();
         setNeedsEmailVerification(false);
         setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
@@ -2593,10 +2830,15 @@ export default function App() {
           ...INITIAL_USER,
           avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
         });
+        setNotifications(INITIAL_NOTIFICATIONS);
         setThreads(INITIAL_MESSAGES);
         setPendingInboxThread(null);
         setActiveInboxThreadId(null);
         unresolvedPeerKeysRef.current.clear();
+        presenceMapRef.current = {};
+        setPresenceMap({});
+        notifiedMessageKeysRef.current.clear();
+        setInAppNotifBanner(null);
         setWallet(EMPTY_WALLET);
         setEarningsSummary(null);
         setPaymentTransactions([]);
@@ -2713,6 +2955,8 @@ export default function App() {
             }
           }
           await syncMessagesFromServer(currentUser);
+          await hydrateUserNotifications(currentUser);
+          await hydrateThreadsPresence(currentUser);
         } catch {
           // Server sync optional offline
         }
@@ -2954,6 +3198,8 @@ export default function App() {
             }
           }
           await syncMessagesFromServer(currentUser);
+          await hydrateUserNotifications(currentUser);
+          await hydrateThreadsPresence(currentUser);
         } catch {
           // Server profile sync optional offline
         }
@@ -3007,6 +3253,8 @@ export default function App() {
     refreshCreatorGiftDashboard,
     refreshEarningsDashboard,
     syncMessagesFromServer,
+    hydrateUserNotifications,
+    hydrateThreadsPresence,
   ]);
 
   // 2a. Auth-gated Firestore Wallet real-time listener (cleanly detached before logout/account switch)
@@ -3048,6 +3296,8 @@ export default function App() {
     const handleFocusResync = () => {
       if (!active || document.visibilityState === 'hidden') return;
       void syncMessagesFromServer(fbUser);
+      void hydrateUserNotifications(fbUser);
+      void hydrateThreadsPresence(fbUser);
     };
     window.addEventListener('focus', handleFocusResync);
     document.addEventListener('visibilitychange', handleFocusResync);
@@ -3155,7 +3405,151 @@ export default function App() {
     fbUser,
     acknowledgeIncomingMessages,
     enrichMissingThreadProfiles,
+    hydrateThreadsPresence,
+    hydrateUserNotifications,
     mergeDirectMessagesIntoThreads,
+    syncMessagesFromServer,
+  ]);
+
+  // 2c. Authoritative Server Presence Heartbeat, Offline Beacon, & FCM Registration
+  useEffect(() => {
+    if (!fbUser) return;
+    let active = true;
+
+    const sendHeartbeat = async () => {
+      if (!active) return;
+      try {
+        const token = await fbUser.getIdToken();
+        if (!active || !token) return;
+        lastAuthTokenRef.current = token;
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'presence:heartbeat',
+              payload: { sessionId: tabSessionIdRef.current },
+            })
+          );
+        } else {
+          await fetch('/api/presence/heartbeat', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              sessionId: tabSessionIdRef.current,
+              invisible: selfPresenceInvisibleRef.current,
+            }),
+          }).catch(() => {});
+        }
+      } catch {
+        // Offline heartbeat skipped cleanly
+      }
+    };
+
+    void sendHeartbeat();
+    if (fbUser.emailVerified) {
+      void syncPresenceToFirestore(fbUser.uid, !selfPresenceInvisibleRef.current);
+    }
+    if (getBrowserNotificationPermission() === 'granted') {
+      setSystemNotifPermission('granted');
+      void registerFcmAndSyncToken(() => fbUser.getIdToken(), { requestPermission: false });
+    }
+
+    let unsubFcmForeground: (() => void) | undefined;
+    void subscribeForegroundFcmMessages((payload) => {
+      if (!active) return;
+      const d = (payload.data || {}) as Record<string, string>;
+      const title = payload.notification?.title || d.title || 'New Message';
+      const body = payload.notification?.body || d.body || 'You have a new message';
+      const threadId = d.threadId || undefined;
+      const dedupKey = d.sourceMessageId || d.notificationId || `${threadId || title}:${body}`;
+      showInAppMessageBanner({
+        dedupKey,
+        title,
+        body,
+        avatarUrl: d.senderAvatarUrl,
+        threadId,
+        openOnDevice: false,
+      });
+    }).then((unsub) => {
+      if (active) unsubFcmForeground = unsub;
+      else unsub();
+    });
+
+    const heartbeatTimer = window.setInterval(() => {
+      void sendHeartbeat();
+      if (fbUser.emailVerified) {
+        void syncPresenceToFirestore(fbUser.uid, !selfPresenceInvisibleRef.current);
+      }
+    }, 10_000);
+
+    const handleOnline = () => {
+      void sendHeartbeat();
+      void syncMessagesFromServer(fbUser);
+      void hydrateUserNotifications(fbUser);
+      void hydrateThreadsPresence(fbUser);
+    };
+
+    const sendOfflineBeacon = () => {
+      const token = lastAuthTokenRef.current;
+      if (!token) return;
+      try {
+        if (navigator.sendBeacon) {
+          const payload = JSON.stringify({
+            token,
+            sessionId: tabSessionIdRef.current,
+          });
+          navigator.sendBeacon(
+            '/api/presence/offline',
+            new Blob([payload], { type: 'application/json' })
+          );
+        } else {
+          void fetch('/api/presence/offline', {
+            method: 'POST',
+            keepalive: true,
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ sessionId: tabSessionIdRef.current }),
+          });
+        }
+      } catch {
+        // Best-effort unload beacon
+      }
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; threadId?: string } | null;
+      if (data?.type === 'vybe-open-thread' && data.threadId) {
+        setPendingInboxThread({ threadId: data.threadId, seq: Date.now() });
+        setActiveSection('inbox');
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', sendOfflineBeacon);
+    window.addEventListener('pagehide', sendOfflineBeacon);
+    window.addEventListener('beforeunload', sendOfflineBeacon);
+    navigator.serviceWorker?.addEventListener('message', handleSwMessage);
+
+    return () => {
+      active = false;
+      window.clearInterval(heartbeatTimer);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', sendOfflineBeacon);
+      window.removeEventListener('pagehide', sendOfflineBeacon);
+      window.removeEventListener('beforeunload', sendOfflineBeacon);
+      navigator.serviceWorker?.removeEventListener('message', handleSwMessage);
+      unsubFcmForeground?.();
+    };
+  }, [
+    fbUser,
+    hydrateThreadsPresence,
+    hydrateUserNotifications,
+    showInAppMessageBanner,
     syncMessagesFromServer,
   ]);
 
@@ -3793,6 +4187,35 @@ export default function App() {
             roomId: 'global-live',
           })
         );
+        const current = auth.currentUser;
+        if (current) {
+          void current.getIdToken().then((token) => {
+            if (!token || socket.readyState !== WebSocket.OPEN) return;
+            lastAuthTokenRef.current = token;
+            const watchUids = Array.from(
+              new Set(
+                threadsRef.current
+                  .filter((t) => !t.isGroup && isLikelyFirebaseUid(t.peerUid))
+                  .map((t) => t.peerUid!)
+              )
+            );
+            socket.send(
+              JSON.stringify({
+                type: 'chat:register',
+                payload: {
+                  threadIds: threadsRef.current.map((t) => t.id),
+                  watchUids,
+                  sessionId: tabSessionIdRef.current,
+                  invisible: selfPresenceInvisibleRef.current,
+                  token,
+                },
+              })
+            );
+          }).catch(() => {});
+          void syncMessagesFromServer(current);
+          void hydrateUserNotifications(current);
+          void hydrateThreadsPresence(current);
+        }
       };
 
       socket.onmessage = (event) => {
@@ -3805,6 +4228,186 @@ export default function App() {
 
           if (msg.type === 'live:presence' && typeof msg.viewerCount === 'number') {
             setLiveViewerCount(Math.max(1, msg.viewerCount));
+          } else if (msg.type === 'chat:registered' && msg.payload) {
+            if (typeof msg.payload.invisible === 'boolean') {
+              setSelfPresenceInvisible(msg.payload.invisible);
+            }
+          } else if (msg.type === 'presence:state' && msg.payload) {
+            const users = msg.payload.users as
+              | Record<string, { online: boolean; lastSeenAt?: string }>
+              | undefined;
+            if (users && typeof users === 'object') {
+              applyPresenceUpdates(users);
+            }
+          } else if (msg.type === 'presence:update' && msg.payload) {
+            const targetUid = String(msg.payload.uid || '');
+            if (targetUid) {
+              applyPresenceUpdates({
+                [targetUid]: {
+                  online: Boolean(msg.payload.online),
+                  lastSeenAt:
+                    typeof msg.payload.lastSeenAt === 'string'
+                      ? msg.payload.lastSeenAt
+                      : undefined,
+                },
+              });
+            }
+          } else if (msg.type === 'notification:new' && msg.payload) {
+            const rawNotif = (msg.payload.notification || msg.payload) as {
+              id?: string;
+              kind?: string;
+              senderUid?: string;
+              senderHandle?: string;
+              senderName?: string;
+              senderAvatarUrl?: string;
+              threadId?: string;
+              sourceMessageId?: string;
+              title?: string;
+              body?: string;
+              read?: boolean;
+              createdAt?: string;
+            };
+            const notifId = String(rawNotif.id || '');
+            const sourceMessageId =
+              typeof rawNotif.sourceMessageId === 'string' ? rawNotif.sourceMessageId : undefined;
+            const myUid = auth.currentUser?.uid || '';
+            if (rawNotif.read || (myUid && rawNotif.senderUid === myUid)) {
+              return;
+            }
+            const ms = rawNotif.createdAt ? Date.parse(rawNotif.createdAt) || Date.now() : Date.now();
+            const numericId =
+              Math.abs(
+                (notifId || sourceMessageId || String(ms))
+                  .split('')
+                  .reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0)
+              ) || ms;
+            const isViewingThread =
+              typeof document !== 'undefined' &&
+              document.visibilityState === 'visible' &&
+              activeSectionRef.current === 'inbox' &&
+              Boolean(rawNotif.threadId && activeInboxThreadIdRef.current === rawNotif.threadId);
+
+            if (isViewingThread && rawNotif.threadId && auth.currentUser) {
+              void auth.currentUser.getIdToken().then((t) => {
+                if (!t) return;
+                void fetch('/api/notifications/read', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${t}`,
+                  },
+                  body: JSON.stringify({ threadId: rawNotif.threadId }),
+                }).catch(() => {});
+              });
+              return;
+            }
+
+            const mapped: InboxNotification = {
+              id: numericId,
+              serverId: notifId || undefined,
+              category:
+                rawNotif.kind === 'dm' ||
+                rawNotif.kind === 'gift' ||
+                rawNotif.kind === 'security' ||
+                rawNotif.kind === 'system'
+                  ? rawNotif.kind
+                  : 'social',
+              text:
+                rawNotif.senderName && rawNotif.kind === 'dm'
+                  ? `${rawNotif.senderName}: ${rawNotif.body || ''}`
+                  : rawNotif.body || rawNotif.title || 'New message',
+              time: 'Just now',
+              unread: true,
+              threadId: rawNotif.threadId,
+              messageId: sourceMessageId,
+              senderUid: rawNotif.senderUid,
+              senderHandle: rawNotif.senderHandle,
+              senderName: rawNotif.senderName,
+              senderAvatarUrl: rawNotif.senderAvatarUrl,
+              createdAtMs: ms,
+            };
+
+            setNotifications((prev) => {
+              const dup = prev.some(
+                (n) =>
+                  (mapped.serverId && n.serverId === mapped.serverId) ||
+                  (mapped.messageId && n.messageId === mapped.messageId)
+              );
+              if (dup) return prev;
+              return [mapped, ...prev].slice(0, 120);
+            });
+
+            showInAppMessageBanner({
+              dedupKey: sourceMessageId || notifId || `${rawNotif.threadId}:${ms}`,
+              title: rawNotif.title || rawNotif.senderName || rawNotif.senderHandle || 'New Message',
+              body: rawNotif.body || 'Sent you a message',
+              avatarUrl: rawNotif.senderAvatarUrl,
+              initials: getInitials(rawNotif.senderName || rawNotif.senderHandle || 'VC'),
+              threadId: rawNotif.threadId,
+              openOnDevice: true,
+            });
+          } else if (msg.type === 'notification:read' && msg.payload) {
+            const readAll = Boolean(msg.payload.all);
+            const readThreadId =
+              typeof msg.payload.threadId === 'string' ? msg.payload.threadId : '';
+            const readNotifIds = new Set(
+              Array.isArray(msg.payload.notificationIds)
+                ? (msg.payload.notificationIds as string[])
+                : []
+            );
+            const readMsgIds = new Set(
+              Array.isArray(msg.payload.updatedIds) ? (msg.payload.updatedIds as string[]) : []
+            );
+
+            setNotifications((prev) =>
+              prev.map((n) => {
+                if (readAll) return { ...n, unread: false };
+                if (readThreadId && n.threadId === readThreadId) return { ...n, unread: false };
+                if (n.serverId && (readNotifIds.has(n.serverId) || readMsgIds.has(n.serverId))) {
+                  return { ...n, unread: false };
+                }
+                if (n.messageId && readMsgIds.has(n.messageId)) return { ...n, unread: false };
+                return n;
+              })
+            );
+
+            if (readAll || readThreadId || readMsgIds.size > 0) {
+              const nowIso = new Date().toISOString();
+              setThreads((prev) =>
+                prev.map((t) => {
+                  const matchesThread = readAll || (readThreadId && t.id === readThreadId);
+                  let changed = false;
+                  const nextMessages = t.messages.map((m) => {
+                    if (
+                      !m.isMe &&
+                      (matchesThread || readMsgIds.has(m.id)) &&
+                      (!m.readStatus || m.deliveryStatus !== 'read')
+                    ) {
+                      changed = true;
+                      return {
+                        ...m,
+                        deliveryStatus: 'read' as const,
+                        readStatus: true,
+                        readAt: m.readAt || nowIso,
+                      };
+                    }
+                    return m;
+                  });
+                  if (!changed && !matchesThread) return t;
+                  const nextUnreadCount = !t.isGroup
+                    ? nextMessages.filter((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read').length
+                    : matchesThread
+                      ? 0
+                      : t.unreadCount ?? 0;
+                  return {
+                    ...t,
+                    messages: nextMessages,
+                    unread: nextUnreadCount > 0,
+                    unreadCount: nextUnreadCount,
+                  };
+                })
+              );
+            }
           } else if (msg.type === 'live:comment' && msg.payload) {
             const sender = String(msg.payload.user || '@viewer');
             const text = String(msg.payload.text || '');
@@ -4053,6 +4656,7 @@ export default function App() {
           } else if (msg.type === 'chat:status' && msg.payload) {
             const updates = Array.isArray(msg.payload.updates)
               ? (msg.payload.updates as Array<{
+                  id?: string;
                   messageId?: string;
                   threadId?: string;
                   conversationId?: string;
@@ -4063,11 +4667,28 @@ export default function App() {
                 }>)
               : [];
             if (updates.length > 0) {
-              const updateMap = new Map(
-                updates
-                  .filter((u) => typeof u.messageId === 'string' && u.messageId)
-                  .map((u) => [u.messageId!, u])
-              );
+              const updateMap = new Map<string, (typeof updates)[number]>();
+              for (const u of updates) {
+                const key = typeof u.id === 'string' && u.id
+                  ? u.id
+                  : typeof u.messageId === 'string' && u.messageId
+                    ? u.messageId
+                    : '';
+                if (key) updateMap.set(key, u);
+              }
+              const readNowIds = new Set<string>();
+              for (const [k, u] of updateMap.entries()) {
+                if (u.readStatus || u.deliveryStatus === 'read') {
+                  readNowIds.add(k);
+                }
+              }
+              if (readNowIds.size > 0) {
+                setNotifications((prev) =>
+                  prev.map((n) =>
+                    n.messageId && readNowIds.has(n.messageId) ? { ...n, unread: false } : n
+                  )
+                );
+              }
               setThreads((prev) =>
                 prev.map((t) => {
                   let changed = false;
@@ -4087,12 +4708,19 @@ export default function App() {
                     };
                   });
                   if (!changed) return t;
-                  const hasUnreadIncoming = !t.isGroup
-                    ? nextMessages.some(
+                  const computedUnreadCount = !t.isGroup
+                    ? nextMessages.filter(
                         (m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read'
-                      )
-                    : t.unread;
-                  return { ...t, messages: nextMessages, unread: hasUnreadIncoming };
+                      ).length
+                    : t.unread
+                      ? Math.max(1, t.unreadCount ?? 1)
+                      : 0;
+                  return {
+                    ...t,
+                    messages: nextMessages,
+                    unread: computedUnreadCount > 0,
+                    unreadCount: computedUnreadCount,
+                  };
                 })
               );
             }
@@ -4178,6 +4806,20 @@ export default function App() {
             ]);
             if (authUser && !isFromSelf) {
               void acknowledgeIncomingMessages(authUser, [wsRecord]);
+              if (!isEncryptedEnvelope && deliveryStatus !== 'read') {
+                const matchedThread = threadsRef.current.find(
+                  (t) => t.id === threadId || (senderUid && t.peerUid === senderUid)
+                );
+                showInAppMessageBanner({
+                  dedupKey: msgId,
+                  title: matchedThread?.name || senderHandle,
+                  body: buildDmPreviewLabel(mType, rawText, fileName, durationSec),
+                  avatarUrl: matchedThread?.avatarUrl,
+                  initials: matchedThread?.initials || getInitials(senderHandle),
+                  threadId,
+                  openOnDevice: true,
+                });
+              }
             }
 
             if (isEncryptedEnvelope && myUid && authUser) {
@@ -4212,6 +4854,22 @@ export default function App() {
                   myUid,
                   userHandleRef.current
                 );
+                if (!isFromSelf && deliveryStatus !== 'read') {
+                  const matchedThread = threadsRef.current.find(
+                    (t) => t.id === threadId || (senderUid && t.peerUid === senderUid)
+                  );
+                  showInAppMessageBanner({
+                    dedupKey: msgId,
+                    title: matchedThread?.name || senderHandle,
+                    body: dec.failed
+                      ? 'Encrypted message'
+                      : buildDmPreviewLabel(mType, dec.text, fileName, durationSec),
+                    avatarUrl: matchedThread?.avatarUrl,
+                    initials: matchedThread?.initials || getInitials(senderHandle),
+                    threadId,
+                    openOnDevice: true,
+                  });
+                }
               })();
             }
           }
@@ -4235,9 +4893,26 @@ export default function App() {
       wsRef.current?.close();
       setWsSocket(null);
     };
-  }, [pushSystemOsNotification, showToast]);
+  }, [
+    applyPresenceUpdates,
+    hydrateThreadsPresence,
+    hydrateUserNotifications,
+    pushSystemOsNotification,
+    showInAppMessageBanner,
+    showToast,
+    syncMessagesFromServer,
+  ]);
 
   const registeredThreadKey = threads.map((t) => t.id).join(',');
+  const watchUidsKey = Array.from(
+    new Set(
+      threads
+        .filter((t) => !t.isGroup && isLikelyFirebaseUid(t.peerUid))
+        .map((t) => t.peerUid!)
+    )
+  )
+    .sort()
+    .join(',');
 
   useEffect(() => {
     if (!wsSocket || wsSocket.readyState !== WebSocket.OPEN || !fbUser) return;
@@ -4245,11 +4920,16 @@ export default function App() {
     const registerChat = async () => {
       const token = await fbUser.getIdToken().catch(() => null);
       if (!active || !token || wsSocket.readyState !== WebSocket.OPEN) return;
+      lastAuthTokenRef.current = token;
+      const watchUids = watchUidsKey ? watchUidsKey.split(',').filter(Boolean) : [];
       wsSocket.send(
         JSON.stringify({
           type: 'chat:register',
           payload: {
             threadIds: threadsRef.current.map((t) => t.id),
+            watchUids,
+            sessionId: tabSessionIdRef.current,
+            invisible: selfPresenceInvisibleRef.current,
             token,
           },
         })
@@ -4259,7 +4939,15 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [wsSocket, fbUser, user.handle, registeredThreadKey]);
+  }, [wsSocket, fbUser, user.handle, registeredThreadKey, watchUidsKey, selfPresenceInvisible]);
+
+  useEffect(() => {
+    if (!fbUser || !fbUser.emailVerified || !watchUidsKey) return;
+    const uids = watchUidsKey.split(',').filter(Boolean);
+    return subscribeToPresenceInFirestore(uids, (updates) => {
+      applyPresenceUpdates(updates);
+    });
+  }, [fbUser, watchUidsKey, applyPresenceUpdates]);
 
   // 5. Web Audio Synth Engine & Uploaded Phone Music Sync
   const activePost = useMemo(
@@ -5249,10 +5937,37 @@ export default function App() {
   }, [needsEmailVerification, fbUser, handleCheckEmailVerification]);
 
   const handleSignOut = async () => {
+    const activeUser = fbUser || auth.currentUser;
+    if (activeUser) {
+      try {
+        const token = await activeUser.getIdToken();
+        await Promise.allSettled([
+          fetch('/api/presence/offline', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ sessionId: tabSessionIdRef.current }),
+          }),
+          unregisterFcmToken(token),
+          activeUser.emailVerified
+            ? syncPresenceToFirestore(activeUser.uid, false)
+            : Promise.resolve(),
+        ]);
+      } catch {
+        // Non-fatal signout presence cleanup
+      }
+    }
     authSyncSeqRef.current += 1;
     unsubWalletRef.current?.();
     unsubWalletRef.current = null;
     walletSyncRef.current.reset();
+    lastAuthTokenRef.current = null;
+    presenceMapRef.current = {};
+    setPresenceMap({});
+    notifiedMessageKeysRef.current.clear();
+    setInAppNotifBanner(null);
     setAuthError(null);
     setAuthUnauthorizedDomainError(false);
     setNeedsEmailVerification(false);
@@ -6724,9 +7439,65 @@ export default function App() {
     [notifications, economyConfig.giftsVisible]
   );
 
-  const unreadNotificationsCount =
-    visibleNotifications.filter((n) => n.unread).length +
-    threads.filter((t) => t.unread).length;
+  const unreadNotificationsCount = useMemo(() => {
+    const dmUnread = threads.reduce((sum, t) => {
+      const count =
+        typeof t.unreadCount === 'number'
+          ? t.unreadCount
+          : t.unread
+            ? Math.max(1, t.messages.filter((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read').length || 1)
+            : 0;
+      return sum + count;
+    }, 0);
+    const nonDmUnread = visibleNotifications.filter((n) => n.unread && n.category !== 'dm').length;
+    return dmUnread + nonDmUnread;
+  }, [threads, visibleNotifications]);
+
+  const handleTogglePresenceVisibility = useCallback(async () => {
+    const nextInvisible = !selfPresenceInvisibleRef.current;
+    selfPresenceInvisibleRef.current = nextInvisible;
+    setSelfPresenceInvisible(nextInvisible);
+    try {
+      localStorage.setItem('vybe_presence_invisible_v1', nextInvisible ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'presence:set',
+          payload: { invisible: nextInvisible },
+        })
+      );
+    }
+
+    if (fbUser) {
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch('/api/presence/status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            invisible: nextInvisible,
+            sessionId: tabSessionIdRef.current,
+          }),
+        });
+        if (fbUser.emailVerified) {
+          void syncPresenceToFirestore(fbUser.uid, !nextInvisible);
+        }
+      } catch {
+        // Optional offline
+      }
+    }
+    showToast(
+      nextInvisible ? 'Status set to Invisible (Offline dot)' : 'Active status ON (Blue dot)',
+      nextInvisible ? '⚪' : '🔵'
+    );
+  }, [fbUser, showToast]);
 
   const handleMarkAllRead = () => {
     const authUser = fbUser;
@@ -6744,6 +7515,7 @@ export default function App() {
       prev.map((t) => ({
         ...t,
         unread: false,
+        unreadCount: 0,
         messages: t.messages.map((m) =>
           !m.isMe
             ? {
@@ -6756,20 +7528,30 @@ export default function App() {
         ),
       }))
     );
-    if (authUser && allUnreadIds.length > 0) {
+    if (authUser) {
       void (async () => {
         const token = await authUser.getIdToken().catch(() => null);
         if (token) {
-          void fetch('/api/social/messages/mark-read', {
+          void fetch('/api/notifications/read', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,
             },
-            body: JSON.stringify({ messageIds: allUnreadIds }),
+            body: JSON.stringify({ all: true }),
           }).catch(() => {});
+          if (allUnreadIds.length > 0) {
+            void fetch('/api/social/messages/mark-read', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ messageIds: allUnreadIds }),
+            }).catch(() => {});
+          }
         }
-        if (authUser.emailVerified) {
+        if (authUser.emailVerified && allUnreadIds.length > 0) {
           void markFirestoreConversationRead(authUser.uid, allUnreadIds);
         }
       })();
@@ -6787,12 +7569,21 @@ export default function App() {
         : [];
       const nowIso = new Date().toISOString();
 
+      setNotifications((prev) =>
+        prev.map((n) =>
+          n.threadId === threadId ||
+          (targetThread?.peerUid && n.senderUid === targetThread.peerUid)
+            ? { ...n, unread: false }
+            : n
+        )
+      );
       setThreads((prev) =>
         prev.map((t) =>
           t.id === threadId
             ? {
                 ...t,
                 unread: false,
+                unreadCount: 0,
                 messages: t.messages.map((m) =>
                   !m.isMe
                     ? {
@@ -6808,7 +7599,7 @@ export default function App() {
         )
       );
 
-      if (fbUser && (unreadMsgIds.length > 0 || targetThread?.peerUid)) {
+      if (fbUser && (unreadMsgIds.length > 0 || targetThread?.peerUid || targetThread)) {
         void (async () => {
           const token = await fbUser.getIdToken().catch(() => null);
           if (token) {
@@ -8494,6 +9285,53 @@ export default function App() {
         </div>
       </div>
 
+      {/* Real-Time TikTok-Style In-App Message Notification Banner */}
+      {inAppNotifBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 right-4 left-4 sm:left-auto sm:w-[340px] z-[95] animate-slide-up"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const tid = inAppNotifBanner.threadId;
+              setInAppNotifBanner(null);
+              if (tid) {
+                handleOpenChatInbox(tid);
+              } else {
+                handleOpenChatInbox();
+              }
+            }}
+            className="w-full text-left bg-[#161627]/95 backdrop-blur-xl border border-blue-500/40 rounded-2xl p-3 shadow-2xl flex items-center gap-3 hover:border-blue-400 transition cursor-pointer"
+          >
+            <div className="relative w-10 h-10 rounded-full shrink-0 overflow-hidden bg-vybePurple/30 border border-white/15 flex items-center justify-center text-xs font-bold text-white">
+              {inAppNotifBanner.avatarUrl ? (
+                <img
+                  src={inAppNotifBanner.avatarUrl}
+                  alt={inAppNotifBanner.title}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <span>{inAppNotifBanner.initials}</span>
+              )}
+              <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-blue-500 border-2 border-[#161627]" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-white truncate">
+                  {inAppNotifBanner.title}
+                </span>
+                <span className="text-[10px] font-bold text-blue-400 shrink-0">Now</span>
+              </div>
+              <p className="text-[11px] text-zinc-300 truncate mt-0.5">
+                {inAppNotifBanner.body}
+              </p>
+            </div>
+          </button>
+        </div>
+      )}
+
       {/* Tiered 3D Video-Style Gift Celebration Overlay (Starter -> Legendary) */}
       {celebration && (
         <Suspense fallback={null}>
@@ -9077,6 +9915,10 @@ export default function App() {
               }}
               systemPermission={systemNotifPermission}
               onSyncSystemNotifications={() => void syncSystemNotifications(true)}
+              selfOnline={!selfPresenceInvisible && (Boolean(wsSocket?.readyState === WebSocket.OPEN) || Boolean(fbUser))}
+              selfInvisible={selfPresenceInvisible}
+              onTogglePresenceVisibility={() => void handleTogglePresenceVisibility()}
+              presenceMap={presenceMap}
             />
           )}
 
@@ -9511,7 +10353,12 @@ export default function App() {
             }`}
           >
             {unreadNotificationsCount > 0 && (
-              <span className="absolute top-1.5 right-2.5 w-2 h-2 rounded-full bg-vybePink" />
+              <span
+                aria-label={`${unreadNotificationsCount} unread notifications`}
+                className="absolute top-0.5 right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-[9px] font-extrabold text-white flex items-center justify-center leading-none shadow"
+              >
+                {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+              </span>
             )}
             <MessageCircle className="w-4 h-4 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Chat</span>

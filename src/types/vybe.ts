@@ -632,10 +632,18 @@ export interface CommunityItem {
 
 export interface InboxNotification {
   id: number;
-  category: 'social' | 'gift' | 'system' | 'security';
+  serverId?: string;
+  category: 'dm' | 'social' | 'gift' | 'system' | 'security';
   text: string;
   time: string;
   unread: boolean;
+  threadId?: string;
+  messageId?: string;
+  senderUid?: string;
+  senderHandle?: string;
+  senderName?: string;
+  senderAvatarUrl?: string;
+  createdAtMs?: number;
 }
 
 export type DirectMessageDeliveryStatus = 'sent' | 'delivered' | 'read';
@@ -684,11 +692,13 @@ export interface DirectMessageThread {
   isOfficialAccount?: boolean;
   isGroup?: boolean;
   isOnline?: boolean;
+  lastSeenAt?: string;
   needsWave?: boolean;
   preview: string;
   time: string;
   lastActivityMs?: number;
   unread: boolean;
+  unreadCount?: number;
   isRequest?: boolean;
   e2eeActive?: boolean;
   e2eeSafetyNumber?: string;

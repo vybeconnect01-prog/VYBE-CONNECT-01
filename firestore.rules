@@ -342,6 +342,24 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidPresence(data) {
+      return data.keys().hasAll(['uid', 'online', 'lastSeenAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'online', 'lastSeenAt', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.online is bool &&
+        data.lastSeenAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPushToken(data) {
+      return data.keys().hasAll(['uid', 'token', 'platform', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'token', 'platform', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
+        data.platform in ['web', 'android', 'ios'] &&
+        data.updatedAt is timestamp;
+    }
+
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
       allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
@@ -385,6 +403,21 @@ service cloud.firestore {
             )
           );
         allow delete: if false;
+      }
+
+      match /fcmTokens/{tokenId} {
+        allow get: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId) && isValidId(tokenId) && isVerifiedUser() && isOwner(userId) &&
+          isValidPushToken(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(tokenId) && isVerifiedUser() && isOwner(userId) &&
+          isValidPushToken(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['token', 'platform', 'updatedAt']) &&
+          incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
       }
     }
 
@@ -668,6 +701,24 @@ service cloud.firestore {
         isValidGiftCatalogItem(incoming()) &&
         incoming().updatedAt == request.time;
       allow delete: if isValidId(giftId) && isAdmin();
+    }
+
+    // 15. Real-time Online Presence (Server-heartbeat timestamped; owner write only)
+    match /presence/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
+        isValidPresence(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().lastSeenAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
+        isValidPresence(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['online', 'lastSeenAt', 'updatedAt']) &&
+        incoming().lastSeenAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
   }
 }

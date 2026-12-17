@@ -9,6 +9,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { GoogleGenAI } from '@google/genai';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { DecodedIdToken, getAuth } from 'firebase-admin/auth';
+import { getMessaging } from 'firebase-admin/messaging';
 import firebaseConfig from './firebase-applet-config.json';
 import {
   buildTotpUri,
@@ -47,12 +48,16 @@ import {
   createCreatorShopItem,
   createCreatorWithdrawalRequest,
   createPendingPaymentTransaction,
+  buildDmNotificationPreview,
   createServerDirectMessage,
+  createServerDirectMessageWithStatus,
   createServerSocialPost,
+  createUserNotification,
   createVipLimitRequest,
   creditVerifiedCoinPackageToServerWallet,
   deleteAndAnonymizeUserAccount,
   deleteGiftCategory,
+  deleteUserPushToken,
   disableUserTotp2fa,
   enableUserTotp2fa,
   endCallSession,
@@ -91,9 +96,12 @@ import {
   getServerSocialPostById,
   getStoredSoundDetail,
   getStoredSoundFileInfo,
+  getUnreadNotificationCountForUid,
   getUserAccountByUid,
   getUserE2eePublicKeyBundle,
+  getUserPresenceRecord,
   getUserPremiumState,
+  getUsersPresenceMap,
   getWebhookLogs,
   hasVerifiedPaystackRef,
   hashSecurityPin,
@@ -116,7 +124,9 @@ import {
   listServerUserAccounts,
   listStoredPlatformSounds,
   listUserCallSessions,
+  listUserNotificationsForUid,
   listUserPaymentTransactions,
+  listUserPushTokensForUid,
   listUserWalletLedger,
   listUserWalletTransactions,
   listVipLimitRequests,
@@ -124,6 +134,7 @@ import {
   markDirectMessagesDelivered,
   markPaymentTransactionStatus,
   markPremiumNotificationsRead,
+  markUserNotificationsRead,
   matchHashedContacts,
   moderateStoredSound,
   promoteVideoPost,
@@ -137,6 +148,7 @@ import {
   registerPrivateMediaFile,
   removeFriendOrCancelRequest,
   reportStoredSoundCopyright,
+  resetAllVolatileOnlinePresence,
   resolvePublicVybeUser,
   respondToFriendRequest,
   restoreUserSubscription,
@@ -173,6 +185,8 @@ import {
   upsertGiftCategory,
   upsertServerUserAccount,
   upsertUserE2eeKeyBundle,
+  upsertUserPresenceState,
+  upsertUserPushToken,
   verifyAndCreditPaymentTransaction,
   verifyLedgerAndAuditIntegrity,
   verifySecurityPinHash,
@@ -180,6 +194,7 @@ import {
   type DirectMessageStatusUpdate,
   type DirectMessageType,
   type ServerDirectMessageRecord,
+  type ServerUserNotificationRecord,
 } from './server/store';
 import {
   fetchPaystackKenyaBanks,
@@ -261,6 +276,15 @@ if (!getApps().length) {
 const adminAuth = getAuth();
 const ADMIN_EMAIL = 'vybeconnect01@gmail.com';
 
+let testTokenVerifierOverride: ((token: string) => Promise<DecodedIdToken>) | null = null;
+
+async function verifyFirebaseIdToken(token: string): Promise<DecodedIdToken> {
+  if (process.env.NODE_ENV === 'test' && testTokenVerifierOverride) {
+    return testTokenVerifierOverride(token);
+  }
+  return adminAuth.verifyIdToken(token);
+}
+
 interface AuthenticatedRequest extends Request {
   authUser?: DecodedIdToken;
 }
@@ -321,7 +345,7 @@ async function requireFirebaseAuth(
   }
   const token = header.slice('Bearer '.length).trim();
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    const decoded = await verifyFirebaseIdToken(token);
     req.authUser = decoded;
     next();
   } catch (err) {
@@ -375,7 +399,7 @@ async function resolveOptionalAuthUid(req: Request): Promise<string | undefined>
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return undefined;
   try {
-    const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+    const decoded = await verifyFirebaseIdToken(header.slice('Bearer '.length).trim());
     return decoded.uid;
   } catch {
     return undefined;
@@ -473,7 +497,24 @@ function checkBiometricEnforcement(
   };
 }
 
-async function startServer() {
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  skipStatic?: boolean;
+  verifyIdTokenOverride?: (token: string) => Promise<DecodedIdToken>;
+  presenceTtlMs?: number;
+  presenceReapIntervalMs?: number;
+}
+
+export async function startServer(options?: StartServerOptions) {
+  if (process.env.NODE_ENV === 'test' && options?.verifyIdTokenOverride) {
+    testTokenVerifierOverride = options.verifyIdTokenOverride;
+  } else if (!options?.verifyIdTokenOverride) {
+    testTokenVerifierOverride = null;
+  }
+
+  resetAllVolatileOnlinePresence();
+
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -500,7 +541,7 @@ async function startServer() {
   });
   const server = http.createServer(app);
   const envPort = Number.parseInt(String(process.env.PORT || ''), 10);
-  const PORT = Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
+  const PORT = typeof options?.port === 'number' ? options.port : Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
 
   // Paystack Webhook (Must read raw body BEFORE express.json() for HMAC-SHA512 verification)
   app.post(
@@ -530,6 +571,61 @@ async function startServer() {
 
   let dispatchDirectMessageWs: ((msg: ServerDirectMessageRecord) => void) | null = null;
   let dispatchMessageStatusWs: ((updates: DirectMessageStatusUpdate[]) => void) | null = null;
+  let dispatchUserNotificationWs:
+    | ((uid: string, notification: ServerUserNotificationRecord, unreadTotal: number) => void)
+    | null = null;
+  let dispatchNotificationsReadWs:
+    | ((uid: string, payload: { threadId?: string; updatedIds: string[]; unreadTotal: number; all?: boolean }) => void)
+    | null = null;
+  let touchPresenceHeartbeat:
+    | ((uid: string, sessionId: string, ws?: WebSocket, invisibleOverride?: boolean) => { online: boolean; invisible: boolean; activeSessions: number; lastSeenAt: string })
+    | null = null;
+  let dropPresenceSession:
+    | ((uid: string, sessionId?: string) => { online: boolean; invisible: boolean; activeSessions: number; lastSeenAt: string })
+    | null = null;
+
+  async function dispatchFcmPushToUid(
+    recipientUid: string,
+    notification: ServerUserNotificationRecord,
+    unreadTotal: number
+  ): Promise<void> {
+    if (process.env.NODE_ENV === 'test') return;
+    const tokens = listUserPushTokensForUid(recipientUid);
+    if (tokens.length === 0) return;
+    try {
+      const messaging = getMessaging();
+      const result = await messaging.sendEachForMulticast({
+        tokens,
+        notification: {
+          title: notification.title,
+          body: notification.body,
+        },
+        data: {
+          kind: notification.kind,
+          notificationId: notification.id,
+          threadId: notification.threadId || '',
+          sourceMessageId: notification.sourceMessageId || '',
+          senderHandle: notification.senderHandle || '',
+          senderName: notification.senderName || '',
+          senderAvatarUrl: notification.senderAvatarUrl || '',
+          unreadTotal: String(unreadTotal),
+        },
+      });
+      result.responses.forEach((resp, idx) => {
+        if (!resp.success) {
+          const code = resp.error?.code || '';
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token'
+          ) {
+            deleteUserPushToken({ uid: recipientUid, token: tokens[idx] });
+          }
+        }
+      });
+    } catch {
+      // FCM push is best-effort alongside WebSocket & browser Notification alerts
+    }
+  }
 
   const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
   const uploadOriginalsDir = path.resolve(uploadsDir, 'originals');
@@ -2469,7 +2565,15 @@ async function startServer() {
       if (updates.length > 0) {
         dispatchMessageStatusWs?.(updates);
       }
-      res.json({ updates });
+      const unreadTotal = getUnreadNotificationCountForUid(uid);
+      if (updates.length > 0 || threadId) {
+        dispatchNotificationsReadWs?.(uid, {
+          threadId,
+          updatedIds: updates.map((u) => u.id),
+          unreadTotal,
+        });
+      }
+      res.json({ updates, unreadTotal });
     }
   );
 
@@ -2633,7 +2737,7 @@ async function startServer() {
         (typeof body.senderHandle === 'string' && body.senderHandle.trim()
           ? body.senderHandle.trim().slice(0, 60)
           : `@user_${uid.slice(0, 6)}`);
-      const msg = createServerDirectMessage({
+      const { message: msg, duplicate } = createServerDirectMessageWithStatus({
         threadId,
         conversationId,
         senderUid: uid,
@@ -2654,8 +2758,241 @@ async function startServer() {
         e2eeIv: typeof body.e2eeIv === 'string' ? body.e2eeIv.slice(0, 128) : undefined,
         e2eeMac: typeof body.e2eeMac === 'string' ? body.e2eeMac.slice(0, 256) : undefined,
       });
-      dispatchDirectMessageWs?.(msg);
-      res.status(201).json({ message: msg });
+      if (!duplicate) {
+        dispatchDirectMessageWs?.(msg);
+        if (!msg.threadId.startsWith('grp-') && msg.recipientUid && msg.recipientUid !== uid) {
+          const senderAcct = getUserAccountByUid(uid);
+          const senderName =
+            senderAcct?.displayName || msg.senderHandle.replace(/^@/, '') || 'Member';
+          const preview = buildDmNotificationPreview({
+            messageType: msg.messageType,
+            text: msg.text,
+            fileName: msg.fileName,
+            durationSec: msg.durationSec,
+            isE2ee: Boolean(msg.e2eeVersion),
+          });
+          const { notification, created } = createUserNotification({
+            uid: msg.recipientUid,
+            kind: 'dm',
+            senderUid: uid,
+            senderHandle: msg.senderHandle,
+            senderName,
+            senderAvatarUrl: senderAcct?.avatarUrl || '',
+            threadId: msg.conversationId || msg.threadId,
+            sourceMessageId: msg.id,
+            title: senderName,
+            body: preview,
+          });
+          if (created && notification) {
+            const unreadTotal = getUnreadNotificationCountForUid(msg.recipientUid);
+            dispatchUserNotificationWs?.(msg.recipientUid, notification, unreadTotal);
+            void dispatchFcmPushToUid(msg.recipientUid, notification, unreadTotal);
+          }
+        }
+      }
+      res.status(duplicate ? 200 : 201).json({ message: msg, duplicate });
+    }
+  );
+
+  // Real-time User Notifications & FCM Token Registration
+  app.get(
+    '/api/notifications',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const limit = Number(req.query.limit ?? 80);
+      res.json({
+        notifications: listUserNotificationsForUid(uid, Number.isFinite(limit) ? limit : 80),
+        unreadTotal: getUnreadNotificationCountForUid(uid),
+      });
+    }
+  );
+
+  app.post(
+    '/api/notifications/read',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim().slice(0, 128) : undefined;
+      const all = req.body?.all === true;
+      const notificationIds = Array.isArray(req.body?.notificationIds)
+        ? (req.body.notificationIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
+        : undefined;
+      const result = markUserNotificationsRead({
+        uid,
+        threadId,
+        notificationIds,
+        all,
+      });
+      dispatchNotificationsReadWs?.(uid, {
+        threadId,
+        updatedIds: result.updatedIds,
+        unreadTotal: result.unreadTotal,
+        all,
+      });
+      res.json({ ok: true, ...result });
+    }
+  );
+
+  app.post(
+    '/api/notifications/fcm-token',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (!token) {
+        res.status(400).json({ error: 'FCM registration token is required.' });
+        return;
+      }
+      upsertUserPushToken({
+        uid,
+        token,
+        platform: typeof req.body?.platform === 'string' ? req.body.platform : 'web',
+        deviceLabel: typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel : '',
+      });
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/notifications/fcm-token',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      if (token) {
+        deleteUserPushToken({ uid, token });
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // Authoritative Online Presence Endpoints (Heartbeat, Multi-Session & Offline Beacon)
+  app.get('/api/presence', async (req: Request, res: Response) => {
+    const rawUids = typeof req.query.uids === 'string' ? req.query.uids : '';
+    const uids = rawUids
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean)
+      .slice(0, 120);
+    const callerUid = await resolveOptionalAuthUid(req);
+    const presence = getUsersPresenceMap(uids);
+    const selfRecord = callerUid ? getUserPresenceRecord(callerUid) : null;
+    res.json({
+      presence,
+      ...(callerUid
+        ? {
+            self: selfRecord ?? {
+              uid: callerUid,
+              online: false,
+              invisible: false,
+              activeSessions: 0,
+              lastSeenAt: new Date().toISOString(),
+            },
+          }
+        : {}),
+    });
+  });
+
+  app.post(
+    '/api/presence/heartbeat',
+    createRateLimiter(180, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const sessionId =
+        (typeof req.body?.sessionId === 'string' && req.body.sessionId.trim().slice(0, 80)) ||
+        'http_default';
+      const invisibleOverride =
+        typeof req.body?.invisible === 'boolean' ? req.body.invisible : undefined;
+      const status = touchPresenceHeartbeat?.(uid, sessionId, undefined, invisibleOverride);
+      res.json({
+        ok: true,
+        presence: status ?? getUserPresenceRecord(uid),
+      });
+    }
+  );
+
+  app.post(
+    '/api/presence/status',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const invisible = Boolean(req.body?.invisible);
+      const sessionId =
+        (typeof req.body?.sessionId === 'string' && req.body.sessionId.trim().slice(0, 80)) ||
+        'http_default';
+      const status = touchPresenceHeartbeat?.(uid, sessionId, undefined, invisible);
+      res.json({
+        ok: true,
+        presence: status ?? getUserPresenceRecord(uid),
+      });
+    }
+  );
+
+  app.post(
+    '/api/presence/offline',
+    express.text({ type: '*/*', limit: '16kb' }),
+    async (req: Request, res: Response) => {
+      let bodyObj: Record<string, unknown> = {};
+      if (typeof req.body === 'string' && req.body.trim()) {
+        try {
+          bodyObj = JSON.parse(req.body) as Record<string, unknown>;
+        } catch {
+          bodyObj = {};
+        }
+      } else if (req.body && typeof req.body === 'object') {
+        bodyObj = req.body as Record<string, unknown>;
+      }
+      const authHeader = req.headers.authorization;
+      const bearerToken =
+        authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+      const token =
+        bearerToken || (typeof bodyObj.token === 'string' ? bodyObj.token.trim() : '');
+      if (!token) {
+        res.status(401).json({ error: 'Authentication token required.' });
+        return;
+      }
+      try {
+        const decoded = await verifyFirebaseIdToken(token);
+        const allSessions = bodyObj.allSessions === true;
+        const sessionId = allSessions
+          ? undefined
+          : typeof bodyObj.sessionId === 'string' && bodyObj.sessionId.trim()
+          ? bodyObj.sessionId.trim().slice(0, 80)
+          : undefined;
+        const status = dropPresenceSession?.(decoded.uid, sessionId);
+        res.json({ ok: true, presence: status });
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      }
     }
   );
 
@@ -6422,8 +6759,129 @@ async function startServer() {
   const wsMessageRate = new Map<WebSocket, number[]>();
   const wsChatMeta = new Map<
     WebSocket,
-    { uid?: string; handle?: string; isAdmin?: boolean; threads: Set<string> }
+    { uid?: string; handle?: string; isAdmin?: boolean; sessionId?: string; threads: Set<string> }
   >();
+
+  // Multi-session authoritative online presence tracker
+  const PRESENCE_TTL_MS = Math.max(100, options?.presenceTtlMs ?? 35_000);
+  const PRESENCE_REAP_INTERVAL_MS = Math.max(50, options?.presenceReapIntervalMs ?? 10_000);
+  const activePresenceSessions = new Map<
+    string,
+    Map<string, { ws?: WebSocket; lastHeartbeatMs: number }>
+  >();
+
+  function broadcastPresenceUpdate(uid: string, record?: ReturnType<typeof upsertUserPresenceState>) {
+    const state = record ?? getUserPresenceRecord(uid);
+    const payload = {
+      uid,
+      online: Boolean(state?.online),
+      lastSeenAt: state?.lastSeenAt || new Date().toISOString(),
+      activeSessions: state?.activeSessions ?? 0,
+    };
+    const eventRaw = JSON.stringify({
+      type: 'presence:update',
+      payload,
+    });
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
+      client.send(eventRaw);
+    }
+  }
+
+  touchPresenceHeartbeat = (
+    uid: string,
+    sessionId: string,
+    ws?: WebSocket,
+    invisibleOverride?: boolean
+  ) => {
+    let sessions = activePresenceSessions.get(uid);
+    if (!sessions) {
+      sessions = new Map();
+      activePresenceSessions.set(uid, sessions);
+    }
+    const prevRecord = getUserPresenceRecord(uid);
+    const wasOnline = Boolean(prevRecord?.online);
+    const wasInvisible = Boolean(prevRecord?.invisible);
+    sessions.set(sessionId, { ws, lastHeartbeatMs: Date.now() });
+
+    const nextRecord = upsertUserPresenceState({
+      uid,
+      online: true,
+      invisible: invisibleOverride,
+      activeSessions: sessions.size,
+      lastSeenAt: new Date().toISOString(),
+    });
+    if (
+      wasOnline !== nextRecord.online ||
+      wasInvisible !== nextRecord.invisible ||
+      !prevRecord
+    ) {
+      broadcastPresenceUpdate(uid, nextRecord);
+    }
+    return nextRecord;
+  };
+
+  dropPresenceSession = (uid: string, sessionId?: string) => {
+    const sessions = activePresenceSessions.get(uid);
+    const prevRecord = getUserPresenceRecord(uid);
+    const wasOnline = Boolean(prevRecord?.online);
+    if (sessions) {
+      if (sessionId) {
+        sessions.delete(sessionId);
+      } else {
+        sessions.clear();
+      }
+      if (sessions.size === 0) {
+        activePresenceSessions.delete(uid);
+      }
+    }
+    const remaining = activePresenceSessions.get(uid)?.size ?? 0;
+    const nextRecord = upsertUserPresenceState({
+      uid,
+      online: remaining > 0,
+      activeSessions: remaining,
+      lastSeenAt: new Date().toISOString(),
+    });
+    if (wasOnline !== nextRecord.online) {
+      broadcastPresenceUpdate(uid, nextRecord);
+    }
+    return nextRecord;
+  };
+
+  const presenceReaperTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [uid, sessions] of activePresenceSessions.entries()) {
+      let removedAny = false;
+      for (const [sid, entry] of sessions.entries()) {
+        const wsDead = Boolean(entry.ws && entry.ws.readyState !== WebSocket.OPEN);
+        const expired = now - entry.lastHeartbeatMs > PRESENCE_TTL_MS;
+        if (wsDead || expired) {
+          sessions.delete(sid);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        if (sessions.size === 0) {
+          activePresenceSessions.delete(uid);
+        }
+        const prev = getUserPresenceRecord(uid);
+        const nextRecord = upsertUserPresenceState({
+          uid,
+          online: sessions.size > 0,
+          activeSessions: sessions.size,
+          lastSeenAt: new Date().toISOString(),
+        });
+        if (Boolean(prev?.online) !== nextRecord.online) {
+          broadcastPresenceUpdate(uid, nextRecord);
+        }
+      }
+    }
+  }, PRESENCE_REAP_INTERVAL_MS);
+  presenceReaperTimer.unref?.();
+
+  server.on('close', () => {
+    clearInterval(presenceReaperTimer);
+  });
 
   function isAuthorizedRoomHost(ws: WebSocket, peerId: string, roomId: string): boolean {
     const callerMeta = wsChatMeta.get(ws);
@@ -6477,6 +6935,35 @@ async function startServer() {
           payload: { updates: relevant },
         })
       );
+    }
+  };
+
+  dispatchUserNotificationWs = (
+    uid: string,
+    notification: ServerUserNotificationRecord,
+    unreadTotal: number
+  ) => {
+    const eventRaw = JSON.stringify({
+      type: 'notification:new',
+      payload: { notification, unreadTotal },
+    });
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN || meta.uid !== uid) continue;
+      client.send(eventRaw);
+    }
+  };
+
+  dispatchNotificationsReadWs = (
+    uid: string,
+    payload: { threadId?: string; updatedIds: string[]; unreadTotal: number; all?: boolean }
+  ) => {
+    const eventRaw = JSON.stringify({
+      type: 'notification:read',
+      payload,
+    });
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN || meta.uid !== uid) continue;
+      client.send(eventRaw);
     }
   };
 
@@ -6553,21 +7040,53 @@ async function startServer() {
               }
             }
           }
+          const requestedSessionId =
+            typeof msg.payload.sessionId === 'string' && msg.payload.sessionId.trim()
+              ? msg.payload.sessionId.trim().slice(0, 80)
+              : peerId;
+          const watchUids = Array.isArray(msg.payload.watchUids)
+            ? msg.payload.watchUids.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 120)
+            : [];
+          const invisibleOverride =
+            typeof msg.payload.invisible === 'boolean' ? msg.payload.invisible : undefined;
           wsChatMeta.set(ws, meta);
           if (typeof msg.payload.token === 'string' && msg.payload.token.trim()) {
-            void adminAuth
-              .verifyIdToken(msg.payload.token.trim())
+            void verifyFirebaseIdToken(msg.payload.token.trim())
               .then((decoded) => {
                 const cur = wsChatMeta.get(ws);
                 if (cur) {
                   cur.uid = decoded.uid;
                   cur.isAdmin = isVerifiedAdmin(decoded);
+                  cur.sessionId = requestedSessionId;
                   const acct = getUserAccountByUid(decoded.uid);
                   const authHandle = acct?.handle?.trim().toLowerCase()
                     || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
                   if (authHandle) cur.handle = authHandle;
+                  const presence = touchPresenceHeartbeat?.(
+                    decoded.uid,
+                    requestedSessionId,
+                    ws,
+                    invisibleOverride
+                  );
                   if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'chat:registered', ok: true, uid: decoded.uid, handle: authHandle }));
+                    ws.send(
+                      JSON.stringify({
+                        type: 'chat:registered',
+                        ok: true,
+                        uid: decoded.uid,
+                        handle: authHandle,
+                        sessionId: requestedSessionId,
+                        presence,
+                      })
+                    );
+                    if (watchUids.length > 0) {
+                      ws.send(
+                        JSON.stringify({
+                          type: 'presence:state',
+                          payload: { presence: getUsersPresenceMap(watchUids) },
+                        })
+                      );
+                    }
                   }
                 }
               })
@@ -6581,6 +7100,56 @@ async function startServer() {
                 }
               });
           }
+          return;
+        }
+
+        if (msg.type === 'presence:heartbeat') {
+          const cur = wsChatMeta.get(ws);
+          if (!cur?.uid) return;
+          const sid = cur.sessionId || peerId;
+          const invisibleOverride =
+            typeof msg.payload?.invisible === 'boolean' ? msg.payload.invisible : undefined;
+          const presence = touchPresenceHeartbeat?.(cur.uid, sid, ws, invisibleOverride);
+          if (ws.readyState === WebSocket.OPEN) {
+            const watchUids = Array.isArray(msg.payload?.watchUids)
+              ? msg.payload.watchUids.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 120)
+              : [];
+            ws.send(
+              JSON.stringify({
+                type: 'presence:ack',
+                payload: {
+                  presence,
+                  ...(watchUids.length > 0 ? { watched: getUsersPresenceMap(watchUids) } : {}),
+                },
+              })
+            );
+          }
+          return;
+        }
+
+        if (msg.type === 'presence:subscribe' && msg.payload) {
+          const cur = wsChatMeta.get(ws);
+          if (!cur?.uid) return;
+          const watchUids = Array.isArray(msg.payload.uids)
+            ? msg.payload.uids.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 120)
+            : [];
+          if (watchUids.length > 0 && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'presence:state',
+                payload: { presence: getUsersPresenceMap(watchUids) },
+              })
+            );
+          }
+          return;
+        }
+
+        if (msg.type === 'presence:set' && msg.payload) {
+          const cur = wsChatMeta.get(ws);
+          if (!cur?.uid) return;
+          const sid = cur.sessionId || peerId;
+          const invisible = Boolean(msg.payload.invisible);
+          touchPresenceHeartbeat?.(cur.uid, sid, ws, invisible);
           return;
         }
 
@@ -7318,9 +7887,13 @@ async function startServer() {
     });
 
     ws.on('close', () => {
+      const closingMeta = wsChatMeta.get(ws);
       peerSockets.delete(peerId);
       wsMessageRate.delete(ws);
       wsChatMeta.delete(ws);
+      if (closingMeta?.uid) {
+        dropPresenceSession?.(closingMeta.uid, closingMeta.sessionId || peerId);
+      }
       for (const [room, hostId] of roomHostPeer.entries()) {
         if (hostId === peerId) {
           roomHostPeer.delete(room);
@@ -7673,32 +8246,56 @@ async function startServer() {
   });
 
   // Vite dev middleware or static production serving
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: hmrDisabled ? false : true,
-        ws: { server, path: '/vite-hmr' },
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+  if (!options?.skipStatic) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const hmrDisabled = process.env.DISABLE_HMR === 'true';
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: hmrDisabled ? false : true,
+          ws: { server, path: '/vite-hmr' },
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`VYBE CONNECT server running on http://0.0.0.0:${PORT}`);
+  await new Promise<void>((resolve) => {
+    server.listen(PORT, options?.host ?? '0.0.0.0', () => {
+      console.log(`VYBE CONNECT server running on http://0.0.0.0:${PORT}`);
+      resolve();
+    });
   });
+
+  return {
+    app,
+    server,
+    wss,
+    close: async () => {
+      clearInterval(presenceReaperTimer);
+      for (const client of wss.clients) {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start VYBE CONNECT server:', err);
-  process.exit(1);
-});
+if (process.env.VYBE_NO_AUTO_START !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start VYBE CONNECT server:', err);
+    process.exit(1);
+  });
+}

@@ -319,6 +319,30 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "name", "category", "emoji", "costVc", "rarity", "animationType", "animationAsset", "soundEffect", "active", "description", "updatedAt"]
+    },
+    "UserPresence": {
+      "title": "UserPresence",
+      "description": "Server-heartbeat timestamped online presence indicator for real-time blue dot status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "online": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "online", "lastSeenAt", "updatedAt"]
+    },
+    "UserPushToken": {
+      "title": "UserPushToken",
+      "description": "User-owned Firebase Cloud Messaging device registration token.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "token": { "type": "string", "minLength": 16, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["web", "android", "ios"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "token", "platform", "updatedAt"]
     }
   },
   "firestore": {
@@ -389,6 +413,14 @@
     "/giftCatalog/{giftId}": {
       "schema": { "$ref": "#/entities/GiftCatalogItem" },
       "description": "Admin-managed virtual gift catalogue items and assets."
+    },
+    "/presence/{userId}": {
+      "schema": { "$ref": "#/entities/UserPresence" },
+      "description": "Timestamped user online/offline presence records."
+    },
+    "/users/{userId}/fcmTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/UserPushToken" },
+      "description": "Private per-user FCM device push tokens."
     }
   }
 }

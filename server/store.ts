@@ -7543,6 +7543,26 @@ export function createServerDirectMessage(input: {
   return msg;
 }
 
+export function createServerDirectMessageWithStatus(
+  input: Parameters<typeof createServerDirectMessage>[0]
+): { message: ServerDirectMessageRecord; duplicate: boolean } {
+  const db = getSqlDb();
+  const cleanClientReqId = input.clientRequestId
+    ? String(input.clientRequestId).trim().slice(0, 80)
+    : undefined;
+  if (cleanClientReqId) {
+    const existing = db
+      .prepare(
+        'SELECT * FROM direct_messages WHERE sender_uid = ? AND client_request_id = ? LIMIT 1'
+      )
+      .get(input.senderUid, cleanClientReqId) as SqlRow | undefined;
+    if (existing) {
+      return { message: rowToDirectMessage(existing), duplicate: true };
+    }
+  }
+  return { message: createServerDirectMessage(input), duplicate: false };
+}
+
 export function listServerDirectMessages(threadId: string): ServerDirectMessageRecord[] {
   const rows = getSqlDb()
     .prepare(
@@ -7589,6 +7609,7 @@ export function listAllServerDirectMessagesForUser(
 
 export interface DirectMessageStatusUpdate {
   id: string;
+  messageId?: string;
   threadId: string;
   conversationId: string;
   senderUid: string;
@@ -7646,6 +7667,7 @@ export function markDirectMessagesDelivered(params: {
 
     return candidateRows.map((r) => ({
       id: asStr(r.id),
+      messageId: asStr(r.id),
       threadId: asStr(r.thread_id),
       conversationId: asOptStr(r.conversation_id) || asStr(r.thread_id),
       senderUid: asStr(r.sender_uid),
@@ -7707,21 +7729,37 @@ export function markConversationMessagesRead(params: {
         ) as SqlRow[];
     }
 
-    if (candidateRows.length === 0) return [];
-    const targetIds = candidateRows.map((r) => asStr(r.id));
-    const placeholders = targetIds.map(() => '?').join(',');
-    db.prepare(
-      `UPDATE direct_messages
-       SET delivery_status = 'read',
-           read_status = 1,
-           delivered_at = COALESCE(delivered_at, ?),
-           read_at = COALESCE(read_at, ?),
-           recipient_uid = COALESCE(NULLIF(recipient_uid, ''), ?)
-       WHERE id IN (${placeholders})`
-    ).run(nowIso, nowIso, params.recipientUid, ...targetIds);
+    if (candidateRows.length > 0) {
+      const targetIds = candidateRows.map((r) => asStr(r.id));
+      const placeholders = targetIds.map(() => '?').join(',');
+      db.prepare(
+        `UPDATE direct_messages
+         SET delivery_status = 'read',
+             read_status = 1,
+             delivered_at = COALESCE(delivered_at, ?),
+             read_at = COALESCE(read_at, ?),
+             recipient_uid = COALESCE(NULLIF(recipient_uid, ''), ?)
+         WHERE id IN (${placeholders})`
+      ).run(nowIso, nowIso, params.recipientUid, ...targetIds);
+
+      db.prepare(
+        `UPDATE user_notifications
+         SET read = 1, read_at = COALESCE(read_at, ?)
+         WHERE uid = ? AND read = 0 AND source_message_id IN (${placeholders})`
+      ).run(nowIso, params.recipientUid, ...targetIds);
+    }
+
+    if (cleanThreadId || cleanSenderUid) {
+      db.prepare(
+        `UPDATE user_notifications
+         SET read = 1, read_at = COALESCE(read_at, ?)
+         WHERE uid = ? AND read = 0 AND ((? != '' AND thread_id = ?) OR (? != '' AND sender_uid = ?))`
+      ).run(nowIso, params.recipientUid, cleanThreadId, cleanThreadId, cleanSenderUid, cleanSenderUid);
+    }
 
     return candidateRows.map((r) => ({
       id: asStr(r.id),
+      messageId: asStr(r.id),
       threadId: asStr(r.thread_id),
       conversationId: asOptStr(r.conversation_id) || asStr(r.thread_id),
       senderUid: asStr(r.sender_uid),
@@ -7732,6 +7770,371 @@ export function markConversationMessagesRead(params: {
       readAt: asOptStr(r.read_at) || nowIso,
     }));
   });
+}
+
+export interface ServerUserNotificationRecord {
+  id: string;
+  uid: string;
+  kind: 'dm' | 'social' | 'gift' | 'system' | 'security';
+  senderUid?: string;
+  senderHandle: string;
+  senderName: string;
+  senderAvatarUrl?: string;
+  threadId?: string;
+  sourceMessageId?: string;
+  title: string;
+  body: string;
+  read: boolean;
+  readAt?: string;
+  createdAt: string;
+}
+
+function rowToUserNotification(row: SqlRow): ServerUserNotificationRecord {
+  const rawKind = asStr(row.kind);
+  const kind: ServerUserNotificationRecord['kind'] =
+    rawKind === 'dm' ||
+    rawKind === 'social' ||
+    rawKind === 'gift' ||
+    rawKind === 'security'
+      ? rawKind
+      : 'system';
+  return {
+    id: asStr(row.id),
+    uid: asStr(row.uid),
+    kind,
+    senderUid: asOptStr(row.sender_uid),
+    senderHandle: asStr(row.sender_handle),
+    senderName: asStr(row.sender_name),
+    senderAvatarUrl: asOptStr(row.sender_avatar_url),
+    threadId: asOptStr(row.thread_id),
+    sourceMessageId: asOptStr(row.source_message_id),
+    title: asStr(row.title),
+    body: asStr(row.body),
+    read: asNum(row.read, 0) > 0,
+    readAt: asOptStr(row.read_at),
+    createdAt: asStr(row.created_at),
+  };
+}
+
+export function buildDmNotificationPreview(params: {
+  messageType: DirectMessageType;
+  text: string;
+  fileName?: string;
+  durationSec?: number;
+  isE2ee?: boolean;
+}): string {
+  if (params.isE2ee || params.text.startsWith('vybe:e2ee:')) {
+    if (params.messageType === 'voice') return '🎤 Sent an encrypted voice note';
+    if (params.messageType === 'image') return '📷 Sent an encrypted photo';
+    if (params.messageType === 'video') return '🎬 Sent an encrypted video';
+    if (params.messageType === 'file') {
+      return params.fileName ? `📎 Sent ${params.fileName}` : '📎 Sent an encrypted file';
+    }
+    return 'Sent you a new encrypted message';
+  }
+  const clean = params.text.trim();
+  if (params.messageType === 'voice') {
+    const dur = params.durationSec
+      ? ` (${Math.floor(params.durationSec / 60)}:${String(Math.round(params.durationSec % 60)).padStart(2, '0')})`
+      : '';
+    return `🎤 Voice note${dur}`;
+  }
+  if (params.messageType === 'image') {
+    return clean && clean !== '[image]' ? `📷 ${clean.slice(0, 100)}` : '📷 Sent a photo';
+  }
+  if (params.messageType === 'video') {
+    return clean && clean !== '[video]' ? `🎬 ${clean.slice(0, 100)}` : '🎬 Sent a video';
+  }
+  if (params.messageType === 'file') {
+    return `📎 ${params.fileName || clean || 'Document'}`.slice(0, 120);
+  }
+  return clean.slice(0, 140) || 'Sent you a message';
+}
+
+export function createUserNotification(input: {
+  uid: string;
+  kind: ServerUserNotificationRecord['kind'];
+  senderUid?: string;
+  senderHandle?: string;
+  senderName?: string;
+  senderAvatarUrl?: string;
+  threadId?: string;
+  sourceMessageId?: string;
+  title: string;
+  body: string;
+}): { notification: ServerUserNotificationRecord | null; created: boolean } {
+  const targetUid = String(input.uid || '').trim();
+  if (!targetUid) return { notification: null, created: false };
+  if (input.senderUid && input.senderUid === targetUid) {
+    return { notification: null, created: false };
+  }
+
+  const db = getSqlDb();
+  const cleanSourceMsgId = input.sourceMessageId ? String(input.sourceMessageId).trim().slice(0, 128) : undefined;
+  if (cleanSourceMsgId) {
+    // Do not create a notification if the referenced message was already read
+    const dmRow = db
+      .prepare('SELECT read_status, delivery_status FROM direct_messages WHERE id = ? LIMIT 1')
+      .get(cleanSourceMsgId) as SqlRow | undefined;
+    if (dmRow && (asNum(dmRow.read_status, 0) > 0 || asStr(dmRow.delivery_status) === 'read')) {
+      return { notification: null, created: false };
+    }
+    const existing = db
+      .prepare('SELECT * FROM user_notifications WHERE uid = ? AND source_message_id = ? LIMIT 1')
+      .get(targetUid, cleanSourceMsgId) as SqlRow | undefined;
+    if (existing) {
+      return { notification: rowToUserNotification(existing), created: false };
+    }
+  }
+
+  const id = `notif_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const nowIso = new Date().toISOString();
+  const senderHandle = String(input.senderHandle || '').trim().slice(0, 60);
+  const senderName = String(input.senderName || senderHandle.replace(/^@/, '') || 'Member').trim().slice(0, 80);
+  const senderAvatarUrl = String(input.senderAvatarUrl || '').trim().slice(0, 1000);
+  const threadId = input.threadId ? String(input.threadId).trim().slice(0, 128) : undefined;
+  const title = String(input.title || senderName).trim().slice(0, 140);
+  const body = String(input.body || '').trim().slice(0, 260);
+
+  db.prepare(
+    `INSERT INTO user_notifications (
+      id, uid, kind, sender_uid, sender_handle, sender_name, sender_avatar_url,
+      thread_id, source_message_id, title, body, read, read_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`
+  ).run(
+    id,
+    targetUid,
+    input.kind,
+    input.senderUid ?? null,
+    senderHandle,
+    senderName,
+    senderAvatarUrl,
+    threadId ?? null,
+    cleanSourceMsgId ?? null,
+    title,
+    body,
+    nowIso
+  );
+
+  return {
+    notification: {
+      id,
+      uid: targetUid,
+      kind: input.kind,
+      senderUid: input.senderUid,
+      senderHandle,
+      senderName,
+      senderAvatarUrl: senderAvatarUrl || undefined,
+      threadId,
+      sourceMessageId: cleanSourceMsgId,
+      title,
+      body,
+      read: false,
+      createdAt: nowIso,
+    },
+    created: true,
+  };
+}
+
+export function listUserNotificationsForUid(uid: string, limit = 80): ServerUserNotificationRecord[] {
+  const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+  const rows = getSqlDb()
+    .prepare('SELECT * FROM user_notifications WHERE uid = ? ORDER BY created_at DESC LIMIT ?')
+    .all(uid, safeLimit) as SqlRow[];
+  return rows.map(rowToUserNotification);
+}
+
+export function getUnreadNotificationCountForUid(uid: string): number {
+  const row = getSqlDb()
+    .prepare('SELECT COUNT(*) AS cnt FROM user_notifications WHERE uid = ? AND read = 0')
+    .get(uid) as SqlRow | undefined;
+  return asNum(row?.cnt, 0);
+}
+
+export function markUserNotificationsRead(params: {
+  uid: string;
+  notificationIds?: string[];
+  threadId?: string;
+  all?: boolean;
+}): { updatedIds: string[]; unreadTotal: number } {
+  const db = getSqlDb();
+  const nowIso = new Date().toISOString();
+  const cleanIds = Array.isArray(params.notificationIds)
+    ? params.notificationIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
+    : [];
+  const cleanThread = params.threadId ? String(params.threadId).trim().slice(0, 128) : '';
+
+  return runInSqlTransaction(() => {
+    let targetRows: SqlRow[] = [];
+    if (params.all) {
+      targetRows = db
+        .prepare('SELECT id FROM user_notifications WHERE uid = ? AND read = 0')
+        .all(params.uid) as SqlRow[];
+      db.prepare(
+        'UPDATE user_notifications SET read = 1, read_at = COALESCE(read_at, ?) WHERE uid = ? AND read = 0'
+      ).run(nowIso, params.uid);
+    } else if (cleanThread) {
+      targetRows = db
+        .prepare('SELECT id FROM user_notifications WHERE uid = ? AND thread_id = ? AND read = 0')
+        .all(params.uid, cleanThread) as SqlRow[];
+      db.prepare(
+        'UPDATE user_notifications SET read = 1, read_at = COALESCE(read_at, ?) WHERE uid = ? AND thread_id = ? AND read = 0'
+      ).run(nowIso, params.uid, cleanThread);
+    } else if (cleanIds.length > 0) {
+      const placeholders = cleanIds.map(() => '?').join(',');
+      targetRows = db
+        .prepare(
+          `SELECT id FROM user_notifications WHERE uid = ? AND read = 0 AND id IN (${placeholders})`
+        )
+        .all(params.uid, ...cleanIds) as SqlRow[];
+      if (targetRows.length > 0) {
+        db.prepare(
+          `UPDATE user_notifications SET read = 1, read_at = COALESCE(read_at, ?) WHERE uid = ? AND read = 0 AND id IN (${placeholders})`
+        ).run(nowIso, params.uid, ...cleanIds);
+      }
+    }
+
+    return {
+      updatedIds: targetRows.map((r) => asStr(r.id)),
+      unreadTotal: getUnreadNotificationCountForUid(params.uid),
+    };
+  });
+}
+
+export function upsertUserPushToken(params: {
+  uid: string;
+  token: string;
+  platform?: string;
+  deviceLabel?: string;
+}): void {
+  const cleanToken = String(params.token || '').trim().slice(0, 512);
+  if (!params.uid || !cleanToken) return;
+  const nowIso = new Date().toISOString();
+  const id = `ptok_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const platform = String(params.platform || 'web').trim().slice(0, 24) || 'web';
+  const deviceLabel = String(params.deviceLabel || '').trim().slice(0, 120);
+  getSqlDb()
+    .prepare(
+      `INSERT INTO user_push_tokens (id, uid, token, platform, device_label, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(uid, token) DO UPDATE SET
+         platform = excluded.platform,
+         device_label = CASE WHEN excluded.device_label != '' THEN excluded.device_label ELSE user_push_tokens.device_label END,
+         updated_at = excluded.updated_at`
+    )
+    .run(id, params.uid, cleanToken, platform, deviceLabel, nowIso, nowIso);
+}
+
+export function deleteUserPushToken(params: { uid: string; token: string }): void {
+  const cleanToken = String(params.token || '').trim().slice(0, 512);
+  if (!params.uid || !cleanToken) return;
+  getSqlDb()
+    .prepare('DELETE FROM user_push_tokens WHERE uid = ? AND token = ?')
+    .run(params.uid, cleanToken);
+}
+
+export function listUserPushTokensForUid(uid: string): string[] {
+  const rows = getSqlDb()
+    .prepare('SELECT token FROM user_push_tokens WHERE uid = ? ORDER BY updated_at DESC LIMIT 20')
+    .all(uid) as SqlRow[];
+  return rows.map((r) => asStr(r.token)).filter(Boolean);
+}
+
+export interface ServerUserPresenceRecord {
+  uid: string;
+  online: boolean;
+  invisible: boolean;
+  activeSessions: number;
+  lastSeenAt: string;
+  updatedAt: string;
+}
+
+export function resetAllVolatileOnlinePresence(): void {
+  const nowIso = new Date().toISOString();
+  getSqlDb()
+    .prepare(
+      'UPDATE user_presence SET online = 0, active_sessions = 0, updated_at = ? WHERE online != 0 OR active_sessions != 0'
+    )
+    .run(nowIso);
+}
+
+export function getUserPresenceRecord(uid: string): ServerUserPresenceRecord | null {
+  if (!uid) return null;
+  const row = getSqlDb()
+    .prepare('SELECT * FROM user_presence WHERE uid = ? LIMIT 1')
+    .get(uid) as SqlRow | undefined;
+  if (!row) return null;
+  const invisible = asNum(row.invisible, 0) > 0;
+  const activeSessions = asNum(row.active_sessions, 0);
+  return {
+    uid: asStr(row.uid),
+    online: !invisible && asNum(row.online, 0) > 0 && activeSessions > 0,
+    invisible,
+    activeSessions,
+    lastSeenAt: asStr(row.last_seen_at),
+    updatedAt: asStr(row.updated_at),
+  };
+}
+
+export function upsertUserPresenceState(params: {
+  uid: string;
+  online: boolean;
+  invisible?: boolean;
+  activeSessions: number;
+  lastSeenAt?: string;
+}): ServerUserPresenceRecord {
+  const db = getSqlDb();
+  const nowIso = new Date().toISOString();
+  const existing = getUserPresenceRecord(params.uid);
+  const invisible = params.invisible ?? existing?.invisible ?? false;
+  const effectiveSessions = Math.max(0, Math.round(params.activeSessions));
+  const effectiveOnline = !invisible && params.online && effectiveSessions > 0;
+  const lastSeenAt = params.lastSeenAt || nowIso;
+
+  db.prepare(
+    `INSERT INTO user_presence (uid, online, invisible, active_sessions, last_seen_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(uid) DO UPDATE SET
+       online = excluded.online,
+       invisible = excluded.invisible,
+       active_sessions = excluded.active_sessions,
+       last_seen_at = excluded.last_seen_at,
+       updated_at = excluded.updated_at`
+  ).run(params.uid, effectiveOnline ? 1 : 0, invisible ? 1 : 0, effectiveSessions, lastSeenAt, nowIso);
+
+  return {
+    uid: params.uid,
+    online: effectiveOnline,
+    invisible,
+    activeSessions: effectiveSessions,
+    lastSeenAt,
+    updatedAt: nowIso,
+  };
+}
+
+export function getUsersPresenceMap(uids: string[]): Record<string, { uid: string; online: boolean; lastSeenAt?: string }> {
+  const cleanUids = Array.from(new Set(uids.map((u) => String(u || '').trim()).filter(Boolean))).slice(0, 150);
+  const out: Record<string, { uid: string; online: boolean; lastSeenAt?: string }> = {};
+  for (const uid of cleanUids) {
+    out[uid] = { uid, online: false };
+  }
+  if (cleanUids.length === 0) return out;
+  const placeholders = cleanUids.map(() => '?').join(',');
+  const rows = getSqlDb()
+    .prepare(`SELECT uid, online, invisible, active_sessions, last_seen_at FROM user_presence WHERE uid IN (${placeholders})`)
+    .all(...cleanUids) as SqlRow[];
+  for (const row of rows) {
+    const uid = asStr(row.uid);
+    const invisible = asNum(row.invisible, 0) > 0;
+    const activeSessions = asNum(row.active_sessions, 0);
+    const online = !invisible && asNum(row.online, 0) > 0 && activeSessions > 0;
+    out[uid] = {
+      uid,
+      online,
+      lastSeenAt: asOptStr(row.last_seen_at),
+    };
+  }
+  return out;
 }
 
 export function hashSecurityPin(pin: string): string {

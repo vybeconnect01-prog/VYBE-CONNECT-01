@@ -1006,6 +1006,50 @@ export function getSqlDb(): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_private_media_owner ON private_media_files(owner_uid, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_private_media_thread ON private_media_files(thread_id);
+
+    CREATE TABLE IF NOT EXISTS user_presence (
+      uid TEXT PRIMARY KEY,
+      online INTEGER NOT NULL DEFAULT 0,
+      invisible INTEGER NOT NULL DEFAULT 0,
+      active_sessions INTEGER NOT NULL DEFAULT 0,
+      last_seen_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_presence_online ON user_presence(online, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      sender_uid TEXT,
+      sender_handle TEXT NOT NULL DEFAULT '',
+      sender_name TEXT NOT NULL DEFAULT '',
+      sender_avatar_url TEXT NOT NULL DEFAULT '',
+      thread_id TEXT,
+      source_message_id TEXT,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      read INTEGER NOT NULL DEFAULT 0,
+      read_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_user_notifs_uid_source_msg
+      ON user_notifications(uid, source_message_id)
+      WHERE source_message_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_user_notifs_uid_created ON user_notifications(uid, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_notifs_uid_thread ON user_notifications(uid, thread_id);
+
+    CREATE TABLE IF NOT EXISTS user_push_tokens (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      token TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT 'web',
+      device_label TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (uid, token)
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_push_tokens_uid ON user_push_tokens(uid, updated_at DESC);
   `);
   ensureColumnExists(db, 'private_media_files', 'recipient_uid', 'TEXT');
 
