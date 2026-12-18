@@ -336,6 +336,8 @@ export interface ServerMediaAssetRecord {
   durationSec?: number;
   transcoded: boolean;
   status: 'processing' | 'ready' | 'failed';
+  storageProvider?: string;
+  category?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -556,7 +558,7 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
     websiteUrl: asOptStr(row.website_url),
     socialLink: asOptStr(row.social_link),
     interests,
-    verified: isOfficial || asBool(row.verified),
+    verified: isOfficial,
     isOfficialAccount: isOfficial,
     vipDepositLimitUsd: asNum(row.vip_deposit_limit_usd, 500),
     kycStatus,
@@ -904,7 +906,7 @@ function rowToSocialPost(
   const joinedAvatar = asOptStr(row.account_avatar_url);
   const authorUid = asStr(row.author_uid);
   const authorIsOfficial = isUidOfficialVybeAccount(authorUid);
-  const authorVerified = authorIsOfficial || asNum(row.account_verified, 0) > 0;
+  const authorVerified = authorIsOfficial;
   return {
     id: asStr(row.id),
     authorUid,
@@ -1495,13 +1497,20 @@ export function ensureOfficialVybeAccountSeeded(): void {
   const currentOfficialUid = getOfficialVybeAccountUid();
 
   // If another real authenticated account already holds the bound official UID, ensure it stays verified
+  // while strictly stripping verification from every non-official personal account.
   if (currentOfficialUid !== OFFICIAL_VYBE_UID) {
     const boundRow = db
       .prepare('SELECT uid FROM user_accounts WHERE uid = ? LIMIT 1')
       .get(currentOfficialUid) as SqlRow | undefined;
     if (boundRow) {
-      db.prepare('UPDATE user_accounts SET verified = 1, role = ?, updated_at = ? WHERE uid = ?').run(
+      db.prepare('UPDATE user_accounts SET verified = 0, updated_at = ? WHERE verified != 0 AND uid != ?').run(
+        now,
+        currentOfficialUid
+      );
+      db.prepare('UPDATE user_accounts SET verified = 1, role = ?, display_name = ?, handle = ?, updated_at = ? WHERE uid = ?').run(
         'admin',
+        OFFICIAL_VYBE_NAME,
+        OFFICIAL_VYBE_HANDLE,
         now,
         currentOfficialUid
       );
@@ -1569,6 +1578,10 @@ export function ensureOfficialVybeAccountSeeded(): void {
        WHERE uid = ?`
     ).run(OFFICIAL_VYBE_HANDLE, OFFICIAL_VYBE_NAME, now, OFFICIAL_VYBE_UID);
   }
+  // Ensure no personal account keeps a legacy verified badge in SQLite
+  db.prepare('UPDATE user_accounts SET verified = 0 WHERE verified != 0 AND uid != ?').run(
+    OFFICIAL_VYBE_UID
+  );
 
   setPlatformSetting(OFFICIAL_ACCOUNT_UID_SETTING_KEY, {
     uid: OFFICIAL_VYBE_UID,
@@ -2544,7 +2557,7 @@ export function upsertServerUserAccount(input: {
     if (existingRow) {
       const existing = rowToUserAccount(existingRow);
       const nextHandle = safeNewHandle(normalizedHandle || existing.handle, existing.handle);
-      const nextVerified = isOfficial ? true : Boolean(existing.verified);
+      const nextVerified = isOfficial;
       acct = {
         ...existing,
         handle: nextHandle,
@@ -2741,16 +2754,24 @@ export function setUserVerifiedByAdmin(
   if (!existingRow) {
     return { ok: false, status: 404, error: 'User account not found on server ledger.' };
   }
-  if (!verified && isUidOfficialVybeAccount(cleanUid)) {
+  const isOfficial = isUidOfficialVybeAccount(cleanUid);
+  if (!verified && isOfficial) {
     return {
       ok: false,
       status: 400,
-      error: 'The official Vybe Connect 01 account verification badge cannot be revoked.',
+      error: 'The official Vybe Connect account verification badge cannot be revoked.',
+    };
+  }
+  if (verified && !isOfficial) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Verification badge is strictly exclusive to the official Vybe Connect (@vybeconnect01) account.',
     };
   }
   const updatedAt = new Date().toISOString();
   db.prepare('UPDATE user_accounts SET verified = ?, updated_at = ? WHERE uid = ?').run(
-    verified ? 1 : 0,
+    isOfficial ? 1 : 0,
     updatedAt,
     cleanUid
   );
@@ -2769,25 +2790,8 @@ export function getPublicVerificationRegistry(): {
   officialName: string;
   verifiedUids: string[];
 } {
-  const db = getSqlDb();
   const officialUid = getOfficialVybeAccountUid();
   const verifiedSet = new Set<string>([officialUid, OFFICIAL_VYBE_UID]);
-  const rows = db
-    .prepare("SELECT uid FROM user_accounts WHERE verified = 1 AND account_status = 'active'")
-    .all() as SqlRow[];
-  for (const row of rows) {
-    const u = asStr(row.uid);
-    if (u) verifiedSet.add(u);
-  }
-  const acctStatusMap = new Map<string, number>();
-  for (const row of db.prepare('SELECT uid, verified FROM user_accounts').all() as SqlRow[]) {
-    acctStatusMap.set(asStr(row.uid), asNum(row.verified, 0));
-  }
-  for (const seed of COMMUNITY_DIRECTORY_PROFILES) {
-    if (seed.verified && acctStatusMap.get(seed.uid) !== 0) {
-      verifiedSet.add(seed.uid);
-    }
-  }
   return {
     officialUid,
     officialHandle: OFFICIAL_VYBE_HANDLE,
@@ -6866,6 +6870,8 @@ function rowToMediaAsset(row: SqlRow): ServerMediaAssetRecord {
         : undefined,
     transcoded: asBool(row.transcoded),
     status,
+    storageProvider: asOptStr(row.storage_provider) || 'vybe_persistent_server',
+    category: asOptStr(row.category) || undefined,
     createdAt: asStr(row.created_at),
     updatedAt: asStr(row.updated_at),
   };
@@ -6880,14 +6886,16 @@ export function upsertMediaAsset(
   const now = new Date().toISOString();
   const createdAt = input.createdAt || now;
   const updatedAt = input.updatedAt || now;
+  const storageProvider = (input.storageProvider || 'vybe_persistent_server').slice(0, 64);
+  const category = (input.category || input.kind || 'other').slice(0, 40);
   getSqlDb()
     .prepare(
       `INSERT INTO media_assets (
         id, owner_uid, visibility, kind, storage_path, original_storage_path,
         playback_url, thumbnail_path, thumbnail_url, original_name, mime_type,
         size_bytes, sha256, video_codec, audio_codec, width, height, duration_sec,
-        transcoded, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        transcoded, status, storage_provider, category, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         storage_path = excluded.storage_path,
         original_storage_path = COALESCE(excluded.original_storage_path, media_assets.original_storage_path),
@@ -6903,6 +6911,8 @@ export function upsertMediaAsset(
         duration_sec = COALESCE(excluded.duration_sec, media_assets.duration_sec),
         transcoded = excluded.transcoded,
         status = excluded.status,
+        storage_provider = COALESCE(excluded.storage_provider, media_assets.storage_provider),
+        category = COALESCE(excluded.category, media_assets.category),
         updated_at = excluded.updated_at`
     )
     .run(
@@ -6926,10 +6936,331 @@ export function upsertMediaAsset(
       input.durationSec ?? null,
       input.transcoded ? 1 : 0,
       input.status,
+      storageProvider,
+      category,
       createdAt,
       updatedAt
     );
-  return { ...input, createdAt, updatedAt };
+  return { ...input, storageProvider, category, createdAt, updatedAt };
+}
+
+export function recordMediaStorageEvent(input: {
+  ownerUid?: string;
+  eventType:
+    | 'upload_ok'
+    | 'upload_failed'
+    | 'transcode_failed'
+    | 'byte_range_served'
+    | 'repair_recovered'
+    | 'orphan_cleaned'
+    | 'asset_deleted';
+  mediaId?: string;
+  category?: string;
+  provider?: string;
+  bytes?: number;
+  errorMessage?: string;
+}): void {
+  try {
+    getSqlDb()
+      .prepare(
+        `INSERT INTO media_events (id, owner_uid, event_type, media_id, category, provider, bytes, error_message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        `mev_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`,
+        (input.ownerUid || '').slice(0, 128),
+        input.eventType,
+        (input.mediaId || '').slice(0, 128),
+        (input.category || '').slice(0, 40),
+        (input.provider || 'vybe_persistent_server').slice(0, 64),
+        Math.max(0, Math.round(Number(input.bytes ?? 0))),
+        (input.errorMessage || '').slice(0, 240),
+        new Date().toISOString()
+      );
+  } catch {
+    // Telemetry is strictly non-fatal
+  }
+}
+
+export interface AdminStorageSummary {
+  totalBytesUsed: number;
+  totalFilesCount: number;
+  storageBudgetBytes: number;
+  usagePercent: number;
+  alertThresholdPercent: number;
+  quotaAlertActive: boolean;
+  breakdownByCategory: Array<{ category: string; count: number; bytes: number }>;
+  breakdownByProvider: Array<{ provider: string; count: number; bytes: number }>;
+  dailyUploadActivity: Array<{ date: string; uploads: number; bytes: number; failed: number }>;
+  failedUploadsCount: number;
+  processingErrorsCount: number;
+  bandwidthBytesServed: number;
+  orphanCount: number;
+  orphanBytes: number;
+  estimatedMonthlyStorageCostUsd: number;
+  estimatedMonthlyBandwidthCostUsd: number;
+  recentEvents: Array<{
+    id: string;
+    eventType: string;
+    category: string;
+    provider: string;
+    bytes: number;
+    errorMessage: string;
+    createdAt: string;
+  }>;
+}
+
+function collectReferencedMediaUrls(db: ReturnType<typeof getSqlDb>): Set<string> {
+  const refs = new Set<string>();
+  const addUrl = (raw?: unknown) => {
+    if (typeof raw !== 'string') return;
+    const clean = raw.trim().split('?')[0];
+    if (clean) refs.add(clean);
+  };
+  for (const r of db.prepare('SELECT media_url, poster_url FROM social_posts').all() as SqlRow[]) {
+    addUrl(r.media_url);
+    addUrl(r.poster_url);
+  }
+  for (const r of db.prepare('SELECT media_url FROM direct_messages WHERE media_url IS NOT NULL').all() as SqlRow[]) {
+    addUrl(r.media_url);
+  }
+  for (const r of db.prepare('SELECT avatar_url, cover_url FROM user_accounts').all() as SqlRow[]) {
+    addUrl(r.avatar_url);
+    addUrl(r.cover_url);
+  }
+  for (const r of db.prepare('SELECT cover_url, id FROM platform_sounds').all() as SqlRow[]) {
+    addUrl(r.cover_url);
+    if (r.id) refs.add(`/api/sounds/file/${asStr(r.id)}`);
+  }
+  return refs;
+}
+
+export function getAdminStorageSummary(): AdminStorageSummary {
+  const db = getSqlDb();
+  const assetRows = db.prepare('SELECT * FROM media_assets').all() as SqlRow[];
+  const referenced = collectReferencedMediaUrls(db);
+
+  let totalBytesUsed = 0;
+  const catMap = new Map<string, { count: number; bytes: number }>();
+  const provMap = new Map<string, { count: number; bytes: number }>();
+  const orphanIds: string[] = [];
+  let orphanBytes = 0;
+
+  const cutoffMs = Date.now() - 10 * 60 * 1000;
+  for (const r of assetRows) {
+    const bytes = asNum(r.size_bytes, 0);
+    const kind = asStr(r.kind, 'file');
+    const vis = asStr(r.visibility, 'public');
+    const rawCategory = asOptStr(r.category) || '';
+    const bucketCategory =
+      vis === 'private'
+        ? 'private_chat'
+        : rawCategory === 'avatars' || rawCategory === 'covers'
+          ? 'avatars_covers'
+          : rawCategory === 'thumbnails'
+            ? 'thumbnails'
+            : kind === 'video'
+              ? 'videos'
+              : kind === 'image'
+                ? 'images'
+                : kind === 'audio'
+                  ? 'audio'
+                  : 'other';
+
+    totalBytesUsed += bytes;
+    const prevCat = catMap.get(bucketCategory) || { count: 0, bytes: 0 };
+    prevCat.count += 1;
+    prevCat.bytes += bytes;
+    catMap.set(bucketCategory, prevCat);
+
+    const provider = asOptStr(r.storage_provider) || 'vybe_persistent_server';
+    const prevProv = provMap.get(provider) || { count: 0, bytes: 0 };
+    prevProv.count += 1;
+    prevProv.bytes += bytes;
+    provMap.set(provider, prevProv);
+
+    const cleanUrl = asStr(r.playback_url).split('?')[0];
+    const createdMs = Date.parse(asStr(r.created_at)) || 0;
+    if (cleanUrl && !referenced.has(cleanUrl) && createdMs < cutoffMs) {
+      orphanIds.push(asStr(r.id));
+      orphanBytes += bytes;
+    }
+  }
+
+  // Include platform_sounds files that live in .vybe-data/sounds
+  const soundRow = db
+    .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM platform_sounds')
+    .get() as SqlRow | undefined;
+  const soundCount = asNum(soundRow?.cnt, 0);
+  const soundBytes = asNum(soundRow?.total_bytes, 0);
+  if (soundBytes > 0 || soundCount > 0) {
+    totalBytesUsed += soundBytes;
+    const prevAudio = catMap.get('audio') || { count: 0, bytes: 0 };
+    prevAudio.count += soundCount;
+    prevAudio.bytes += soundBytes;
+    catMap.set('audio', prevAudio);
+  }
+
+  const days: Array<{ date: string; uploads: number; bytes: number; failed: number }> = [];
+  const dayIndex = new Map<string, { date: string; uploads: number; bytes: number; failed: number }>();
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+    const entry = { date: d, uploads: 0, bytes: 0, failed: 0 };
+    days.push(entry);
+    dayIndex.set(d, entry);
+  }
+  for (const r of assetRows) {
+    const d = asStr(r.created_at).slice(0, 10);
+    const bucket = dayIndex.get(d);
+    if (bucket) {
+      bucket.uploads += 1;
+      bucket.bytes += asNum(r.size_bytes, 0);
+    }
+  }
+
+  const eventRows = db
+    .prepare('SELECT * FROM media_events ORDER BY created_at DESC LIMIT 200')
+    .all() as SqlRow[];
+  let failedUploadsCount = 0;
+  let processingErrorsCount = 0;
+  let bandwidthBytesServed = 0;
+
+  for (const ev of eventRows) {
+    const et = asStr(ev.event_type);
+    const evDate = asStr(ev.created_at).slice(0, 10);
+    if (et === 'upload_failed') {
+      failedUploadsCount += 1;
+      const bucket = dayIndex.get(evDate);
+      if (bucket) bucket.failed += 1;
+    } else if (et === 'transcode_failed') {
+      processingErrorsCount += 1;
+      const bucket = dayIndex.get(evDate);
+      if (bucket) bucket.failed += 1;
+    } else if (et === 'byte_range_served') {
+      bandwidthBytesServed += asNum(ev.bytes, 0);
+    }
+  }
+
+  // Firebase Blaze pricing baseline (~$0.026 / GB stored, ~$0.12 / GB egress)
+  const gbStored = totalBytesUsed / (1024 * 1024 * 1024);
+  const gbServed = bandwidthBytesServed / (1024 * 1024 * 1024);
+  const storageBudgetBytes = 5 * 1024 * 1024 * 1024; // 5 GB Firebase Spark/Baseline budget alert
+  const alertThresholdPercent = 80;
+  const usagePercent = Math.min(100, Math.round((totalBytesUsed / storageBudgetBytes) * 10000) / 100);
+
+  return {
+    totalBytesUsed,
+    totalFilesCount: assetRows.length + soundCount,
+    storageBudgetBytes,
+    usagePercent,
+    alertThresholdPercent,
+    quotaAlertActive: usagePercent >= alertThresholdPercent,
+    breakdownByCategory: Array.from(catMap.entries()).map(([category, v]) => ({
+      category,
+      count: v.count,
+      bytes: v.bytes,
+    })),
+    breakdownByProvider: Array.from(provMap.entries()).map(([provider, v]) => ({
+      provider,
+      count: v.count,
+      bytes: v.bytes,
+    })),
+    dailyUploadActivity: days,
+    failedUploadsCount,
+    processingErrorsCount,
+    bandwidthBytesServed,
+    orphanCount: orphanIds.length,
+    orphanBytes,
+    estimatedMonthlyStorageCostUsd: Math.round(gbStored * 0.026 * 10000) / 10000,
+    estimatedMonthlyBandwidthCostUsd: Math.round(gbServed * 0.12 * 10000) / 10000,
+    recentEvents: eventRows.slice(0, 15).map((ev) => ({
+      id: asStr(ev.id),
+      eventType: asStr(ev.event_type),
+      category: asStr(ev.category),
+      provider: asStr(ev.provider),
+      bytes: asNum(ev.bytes, 0),
+      errorMessage: asStr(ev.error_message),
+      createdAt: asStr(ev.created_at),
+    })),
+  };
+}
+
+export function cleanupOrphanedMediaAssets(dirs?: {
+  uploadsDir?: string;
+  privateUploadsDir?: string;
+}): { cleanedCount: number; reclaimedBytes: number } {
+  const db = getSqlDb();
+  const referenced = collectReferencedMediaUrls(db);
+  const cutoffMs = Date.now() - 10 * 60 * 1000;
+  const rows = db.prepare('SELECT * FROM media_assets').all() as SqlRow[];
+
+  let cleanedCount = 0;
+  let reclaimedBytes = 0;
+
+  runInSqlTransaction(() => {
+    for (const r of rows) {
+      const id = asStr(r.id);
+      const playbackUrl = asStr(r.playback_url).split('?')[0];
+      const createdMs = Date.parse(asStr(r.created_at)) || 0;
+      if (!playbackUrl || referenced.has(playbackUrl) || createdMs >= cutoffMs) {
+        continue;
+      }
+      const bytes = asNum(r.size_bytes, 0);
+      const storagePath = asStr(r.storage_path);
+      const thumbPath = asOptStr(r.thumbnail_path);
+
+      if (storagePath.startsWith('uploads/') && dirs?.uploadsDir) {
+        const rel = storagePath.slice('uploads/'.length);
+        const full = path.resolve(dirs.uploadsDir, rel);
+        if (full.startsWith(path.resolve(dirs.uploadsDir) + path.sep) && fs.existsSync(full)) {
+          try {
+            fs.unlinkSync(full);
+          } catch {
+            // ignore unlink errors
+          }
+        }
+      } else if (storagePath.startsWith('private-uploads/') && dirs?.privateUploadsDir) {
+        const rel = path.basename(storagePath);
+        const full = path.resolve(dirs.privateUploadsDir, rel);
+        if (full.startsWith(path.resolve(dirs.privateUploadsDir) + path.sep) && fs.existsSync(full)) {
+          try {
+            fs.unlinkSync(full);
+          } catch {
+            // ignore unlink errors
+          }
+        }
+      }
+
+      if (thumbPath && thumbPath.startsWith('uploads/') && dirs?.uploadsDir) {
+        const rel = thumbPath.slice('uploads/'.length);
+        const full = path.resolve(dirs.uploadsDir, rel);
+        if (full.startsWith(path.resolve(dirs.uploadsDir) + path.sep) && fs.existsSync(full)) {
+          try {
+            fs.unlinkSync(full);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      db.prepare('DELETE FROM media_blobs WHERE storage_path = ?').run(storagePath);
+      db.prepare('DELETE FROM media_assets WHERE id = ?').run(id);
+      cleanedCount += 1;
+      reclaimedBytes += bytes;
+    }
+  });
+
+  if (cleanedCount > 0) {
+    recordMediaStorageEvent({
+      eventType: 'orphan_cleaned',
+      category: 'maintenance',
+      provider: 'system',
+      bytes: reclaimedBytes,
+      errorMessage: `Cleaned ${cleanedCount} orphaned media records`,
+    });
+  }
+
+  return { cleanedCount, reclaimedBytes };
 }
 
 export function findMediaAssetByHash(
@@ -9671,7 +10002,7 @@ const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
     bio: 'Amapiano & Afro-house DJ · Rooftop live vinyl streams',
     interests: ['Music', 'Dance', 'Live'],
     mutualCount: 6,
-    verified: true,
+    verified: false,
     reasonTag: 'Suggested creator · Amapiano & Live',
     category: 'suggested',
   },
@@ -9683,7 +10014,7 @@ const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
     bio: 'Afro-Tech producer & Westlands rooftop host',
     interests: ['Music', 'Nightlife', 'Tech'],
     mutualCount: 9,
-    verified: true,
+    verified: false,
     reasonTag: '9 mutual friends in Nairobi',
     category: 'pymk',
   },
@@ -9695,7 +10026,7 @@ const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
     bio: 'Nairobi Builders host · Indie maker & creator ops',
     interests: ['Tech', 'Communities', 'Design'],
     mutualCount: 5,
-    verified: true,
+    verified: false,
     reasonTag: 'Sent you a friend request',
     category: 'pymk',
   },
@@ -9707,7 +10038,7 @@ const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
     bio: 'Afrobeats synth designer · Sound pack collaborations',
     interests: ['Music', 'Sounds', 'Tech'],
     mutualCount: 4,
-    verified: true,
+    verified: false,
     reasonTag: 'Shares Music & Sounds interests',
     category: 'suggested',
   },
@@ -9931,7 +10262,7 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
       interests: parsedInterests,
       mutualCount: matchesExistingUid ? existing?.mutualCount ?? Math.max(1, Math.min(8, followersCount || 1)) : Math.max(1, Math.min(8, followersCount || 1)),
       followersCount,
-      verified: Boolean(asNum(row.verified, 0) > 0 || rIsOfficial),
+      verified: rIsOfficial,
       isOfficialAccount: rIsOfficial,
       reasonTag: rIsOfficial ? 'Official Vybe Connect account' : (matchesExistingUid ? existing?.reasonTag : undefined) || 'Registered on Vybe Connect',
       category: (matchesExistingUid ? existing?.category : undefined) || 'suggested',

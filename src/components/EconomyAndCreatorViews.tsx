@@ -3730,16 +3730,8 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-white truncate flex items-center gap-1.5">
                       <span className="truncate">{creator.name}</span>
-                      {(creator.verified ||
-                        creator.isOfficialAccount ||
-                        isOfficialVybeAccount({ uid: creator.uid })) && (
-                        <VerifiedBadge
-                          size="sm"
-                          isOfficial={Boolean(
-                            creator.isOfficialAccount ||
-                              isOfficialVybeAccount({ uid: creator.uid })
-                          )}
-                        />
+                      {isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle }) && (
+                        <VerifiedBadge size="sm" isOfficial />
                       )}
                     </div>
                     <div className="text-xs text-zinc-400 truncate">

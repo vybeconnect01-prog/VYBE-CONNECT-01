@@ -2,6 +2,8 @@
 // Vybe Connect Firebase Cloud Messaging background service worker
 // Handles incoming Web Push / FCM notifications when the tab is backgrounded or closed.
 
+const seenPushTags = new Set();
+
 self.addEventListener('push', (event) => {
   if (!event.data) return;
   let payload = {};
@@ -13,21 +15,30 @@ self.addEventListener('push', (event) => {
 
   const notif = payload.notification || {};
   const data = payload.data || {};
-  const title = notif.title || data.title || 'New message on VYBE CONNECT';
+  const title = notif.title || data.title || 'New message on Vybe Connect';
   const body = notif.body || data.body || 'You have a new direct message.';
   const threadId = typeof data.threadId === 'string' ? data.threadId : '';
-  const tag =
-    typeof data.sourceMessageId === 'string' && data.sourceMessageId
-      ? `vybe-dm-${data.sourceMessageId}`
-      : threadId
-        ? `vybe-thread-${threadId}`
-        : `vybe-notif-${Date.now()}`;
+  const sourceMessageId = typeof data.sourceMessageId === 'string' ? data.sourceMessageId : '';
+  const tag = sourceMessageId
+    ? `vybe-dm-${sourceMessageId}`
+    : threadId
+      ? `vybe-thread-${threadId}`
+      : `vybe-notif-${Date.now()}`;
+
+  if (sourceMessageId && seenPushTags.has(tag)) {
+    return;
+  }
+  seenPushTags.add(tag);
+  if (seenPushTags.size > 300) {
+    const oldest = seenPushTags.values().next().value;
+    if (oldest) seenPushTags.delete(oldest);
+  }
 
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
       icon: '/pwa-192x192.png',
-      badge: '/pwa-192x192.png',
+      badge: '/pwa-96x96.png',
       tag,
       renotify: false,
       data: {

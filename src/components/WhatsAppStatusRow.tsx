@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
 
@@ -370,17 +372,18 @@ export function WhatsAppStatusRow({
                   total={creator.slides.length}
                   viewedCount={viewedCount}
                 />
-                <img
+                <UserAvatar
+                  handle={creator.handle}
+                  name={creator.name}
                   src={creator.avatar}
-                  alt={creator.name}
-                  className="h-14 w-14 rounded-full object-cover"
+                  sizeClass="h-14 w-14"
                 />
                 {hasAudio && <WaveformBadge />}
               </div>
               <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
                 <span className="truncate">{creator.name}</span>
-                {creator.verified && (
-                  <VerifiedBadge size="xs" isOfficial={Boolean(creator.isOfficialAccount)} />
+                {isOfficialVybeAccount({ handle: creator.handle }) && (
+                  <VerifiedBadge size="xs" isOfficial />
                 )}
               </span>
             </button>
@@ -423,15 +426,10 @@ export function WhatsAppStatusRow({
             <div className="flex items-center justify-between text-white">
               <span className="inline-flex items-center gap-1 font-semibold text-sm min-w-0">
                 <span className="truncate">{currentViewerGroup.name}</span>
-                {'verified' in currentViewerGroup && currentViewerGroup.verified && (
-                  <VerifiedBadge
-                    size="xs"
-                    isOfficial={Boolean(
-                      'isOfficialAccount' in currentViewerGroup &&
-                        currentViewerGroup.isOfficialAccount
-                    )}
-                  />
-                )}
+                {'handle' in currentViewerGroup &&
+                  isOfficialVybeAccount({ handle: currentViewerGroup.handle }) && (
+                    <VerifiedBadge size="xs" isOfficial />
+                  )}
               </span>
               <button
                 type="button"

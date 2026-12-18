@@ -1,5 +1,5 @@
 export const OFFICIAL_VYBE_UID = 'official-vybeconnect01';
-export const OFFICIAL_VYBE_NAME = 'Vybe Connect 01';
+export const OFFICIAL_VYBE_NAME = 'Vybe Connect';
 export const OFFICIAL_VYBE_HANDLE = '@vybeconnect01';
 export const OFFICIAL_VYBE_EMAIL = 'vybeconnect01@gmail.com';
 
@@ -20,12 +20,13 @@ export function getRuntimeOfficialVybeUid(): string {
 }
 
 /**
- * Determines whether an account is the designated official Vybe Connect 01 account.
- * Strictly relies on unique account ID or verified admin email — NEVER on editable
- * display names or usernames/handles so impersonation cannot grant verification.
+ * Determines whether an account is the designated official Vybe Connect account.
+ * Strictly relies on unique Firebase Auth UID or verified official email — NEVER on
+ * editable display names or usernames/handles so impersonation cannot grant verification.
  */
 export function isOfficialVybeAccount(params: {
   uid?: string | null;
+  handle?: string | null;
   email?: string | null;
   emailVerified?: boolean | null;
   officialUid?: string | null;
@@ -45,9 +46,9 @@ export function isOfficialVybeAccount(params: {
 }
 
 /**
- * Checks whether an account should display the verified blue badge based strictly
- * on official unique account identity or an authoritative verification flag/UID set.
- * Display names and @handles are intentionally excluded.
+ * Strictly restricts the blue verified tick EXCLUSIVELY to the official Vybe Connect
+ * (@vybeconnect01) account identified by permanent Firebase Auth UID or verified official email.
+ * Personal/creator accounts NEVER display the blue verified tick.
  */
 export function isAccountVerified(params: {
   uid?: string | null;
@@ -58,22 +59,19 @@ export function isAccountVerified(params: {
   officialUid?: string | null;
   verifiedUids?: ReadonlySet<string> | null;
 }): boolean {
-  if (params.isOfficialAccount === true) return true;
-  if (
-    isOfficialVybeAccount({
-      uid: params.uid,
-      email: params.email,
-      emailVerified: params.emailVerified,
-      officialUid: params.officialUid,
-    })
-  ) {
-    return true;
+  if (params.isOfficialAccount === true) {
+    // Only trust isOfficialAccount when backed by UID or if UID isn't a personal user claiming it
+    const uid = typeof params.uid === 'string' ? params.uid.trim() : '';
+    if (!uid || isOfficialVybeAccount({ uid, email: params.email, emailVerified: params.emailVerified, officialUid: params.officialUid })) {
+      return true;
+    }
   }
-  const uid = typeof params.uid === 'string' ? params.uid.trim() : '';
-  if (uid && params.verifiedUids?.has(uid)) {
-    return true;
-  }
-  return params.verified === true;
+  return isOfficialVybeAccount({
+    uid: params.uid,
+    email: params.email,
+    emailVerified: params.emailVerified,
+    officialUid: params.officialUid,
+  });
 }
 
 export function isReservedOfficialHandle(rawHandle: string): boolean {

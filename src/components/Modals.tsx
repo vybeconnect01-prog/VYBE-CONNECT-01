@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import {
   getCurrentAuthHostname,
   isLocalIpAliasHost,
@@ -135,20 +136,18 @@ export function CommentsDrawer({
           ) : (
             post.comments.map((c) => (
               <div key={c.id} className="flex items-start gap-2.5">
-                <div className="w-8 h-8 rounded-full bg-card border border-white/10 flex items-center justify-center text-xs font-bold text-vybeCyan shrink-0">
-                  {c.user.replace('@', '').slice(0, 2).toUpperCase()}
-                </div>
+                <UserAvatar
+                  uid={c.uid}
+                  handle={c.user}
+                  name={c.user}
+                  sizeClass="w-8 h-8"
+                />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="inline-flex items-center gap-1 min-w-0">
                       <span className="text-xs font-bold text-zinc-300 truncate">{c.user}</span>
-                      {(c.verified || isOfficialVybeAccount({ uid: c.uid })) && (
-                        <VerifiedBadge
-                          size="xs"
-                          isOfficial={Boolean(
-                            c.isOfficialAccount || isOfficialVybeAccount({ uid: c.uid })
-                          )}
-                        />
+                      {isOfficialVybeAccount({ uid: c.uid, handle: c.user }) && (
+                        <VerifiedBadge size="xs" isOfficial />
                       )}
                     </span>
                     <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
@@ -164,9 +163,7 @@ export function CommentsDrawer({
           onSubmit={handleSubmit}
           className="pt-3 border-t border-white/10 flex items-center gap-2"
         >
-          <div className="w-8 h-8 rounded-full vybe-gradient-bg flex items-center justify-center text-xs font-bold text-white shrink-0">
-            {getInitials(userName)}
-          </div>
+          <UserAvatar name={userName} sizeClass="w-8 h-8" />
           <input
             type="text"
             value={text}
@@ -1775,12 +1772,17 @@ export function AuthOnboardingModal({
     >
       <div className="w-full max-w-md bg-[#1C1C2B] border border-white/15 rounded-3xl p-6 shadow-2xl animate-slide-up space-y-4 my-auto">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <span className="font-display font-extrabold italic text-lg text-white">
-              VYBE
-            </span>
-            <span className="font-display font-extrabold text-base text-vybeCyan">
-              CONNECT
+          <div className="inline-flex flex-col items-center">
+            <div className="flex items-center gap-1.5">
+              <span className="font-display font-extrabold italic text-lg text-white">
+                VYBE
+              </span>
+              <span className="font-display font-extrabold text-base text-vybeCyan">
+                CONNECT
+              </span>
+            </div>
+            <span className="text-[10px] font-semibold tracking-[0.26em] text-white lowercase -mt-0.5">
+              africa
             </span>
           </div>
           {!required && (
@@ -1806,7 +1808,7 @@ export function AuthOnboardingModal({
           <p className="text-xs text-zinc-400 mt-1">
             {mode === 'reset'
               ? 'Enter your account email and we will send you a secure reset link.'
-              : 'WATCH + MATCH + CHAT + CREATE + EARN'}
+              : 'WATCH • CONNECT • CHAT • CREATE • EARN'}
           </p>
         </div>
 

@@ -132,23 +132,29 @@ export async function ensureUserDocuments(
     const isOfficialEmail =
       fbUser.emailVerified === true &&
       (fbUser.email || '').trim().toLowerCase() === 'vybeconnect01@gmail.com';
-    const resolvedDisplayName = isOfficialEmail ? 'Vybe Connect 01' : displayName;
-    const resolvedUsername = isOfficialEmail ? '@vybeconnect01' : username;
+    const isOfficialUser =
+      isOfficialEmail || isOfficialVybeAccount({ uid, email: fbUser.email });
+    const resolvedDisplayName = isOfficialUser ? 'Vybe Connect' : displayName;
+    const resolvedUsername = isOfficialUser ? '@vybeconnect01' : username;
 
     if (!userSnap.exists()) {
       await setDoc(userRef, {
         uid,
         username: resolvedUsername,
         displayName: resolvedDisplayName,
-        bio: isOfficialEmail
+        bio: isOfficialUser
           ? 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.'
-          : 'Creating on VYBE CONNECT · WATCH + MATCH + CHAT + CREATE + EARN',
-        avatarInitials: isOfficialEmail ? 'VC' : getInitials(resolvedDisplayName),
+          : 'Creating on VYBE CONNECT · WATCH + CONNECT + CHAT + CREATE + EARN',
+        avatarInitials: isOfficialUser ? 'VC' : getInitials(resolvedDisplayName),
+        ...(fbUser.photoURL && fbUser.photoURL.startsWith('https://')
+          ? { avatarUrl: fbUser.photoURL.slice(0, 1000) }
+          : {}),
         interests: ['Music', 'Technology', 'Creativity'],
         followersCount: 0,
         followingCount: 0,
         likesCount: 0,
         verified: false,
+        isOfficialAccount: false,
         ageVerified: true,
         subscriptionTier: 'free',
         accountStatus: 'active',
@@ -157,42 +163,63 @@ export async function ensureUserDocuments(
       if (isOfficialEmail) {
         await updateDoc(userRef, {
           verified: true,
-          displayName: 'Vybe Connect 01',
+          isOfficialAccount: true,
+          displayName: 'Vybe Connect',
           username: '@vybeconnect01',
           updatedAt: serverTimestamp(),
         }).catch(() => {});
         profilePatch = {
           ...profilePatch,
-          name: 'Vybe Connect 01',
+          name: 'Vybe Connect',
           handle: '@vybeconnect01',
+          avatarUrl:
+            fbUser.photoURL && fbUser.photoURL.startsWith('https://')
+              ? fbUser.photoURL
+              : undefined,
           verified: true,
         };
       }
     } else {
       const data = userSnap.data();
-      let verifiedFlag = Boolean(data.verified);
       let currentName = String(data.displayName || resolvedDisplayName);
       let currentHandle = String(data.username || resolvedUsername);
-      if (isOfficialEmail && !verifiedFlag) {
-        verifiedFlag = true;
-        if (!data.displayName || String(data.displayName).toLowerCase() === 'vybeconnect01') {
-          currentName = 'Vybe Connect 01';
+      if (isOfficialUser) {
+        if (
+          !data.displayName ||
+          String(data.displayName).toLowerCase() === 'vybeconnect01' ||
+          String(data.displayName).toLowerCase() === 'vybe connect 01'
+        ) {
+          currentName = 'Vybe Connect';
         }
         if (!data.username) {
           currentHandle = '@vybeconnect01';
         }
-        await updateDoc(userRef, {
-          verified: true,
-          displayName: currentName,
-          username: currentHandle,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        if (isOfficialEmail && (!data.verified || data.displayName === 'Vybe Connect 01')) {
+          await updateDoc(userRef, {
+            verified: true,
+            isOfficialAccount: true,
+            displayName: currentName,
+            username: currentHandle,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
+      const verifiedFlag = isOfficialUser;
       profilePatch = {
         uid,
         name: currentName,
         handle: currentHandle,
         bio: typeof data.bio === 'string' ? data.bio : '',
+        avatarUrl:
+          typeof data.avatarUrl === 'string' && !data.avatarUrl.startsWith('blob:')
+            ? data.avatarUrl
+            : fbUser.photoURL && fbUser.photoURL.startsWith('https://')
+            ? fbUser.photoURL
+            : undefined,
+        coverUrl:
+          typeof data.coverUrl === 'string' && !data.coverUrl.startsWith('blob:')
+            ? data.coverUrl
+            : undefined,
         interests: Array.isArray(data.interests) ? data.interests : [],
         followingCount: Number(data.followingCount ?? 0),
         followersCount: String(data.followersCount ?? 0),
@@ -302,14 +329,40 @@ export async function updatePublicProfileInFirestore(
     bio?: string;
     interests?: string[];
     avatarInitials?: string;
+    avatarUrl?: string;
+    coverUrl?: string;
     subscriptionTier?: UserProfile['subscriptionTier'];
   }
 ) {
   try {
     const userRef = doc(db, 'users', uid);
+    const sanitizedPatch = {
+      ...patch,
+      ...(patch.avatarUrl !== undefined
+        ? {
+            avatarUrl:
+              patch.avatarUrl &&
+              !patch.avatarUrl.startsWith('blob:') &&
+              !patch.avatarUrl.startsWith('data:')
+                ? patch.avatarUrl.slice(0, 1000)
+                : undefined,
+          }
+        : {}),
+      ...(patch.coverUrl !== undefined
+        ? {
+            coverUrl:
+              patch.coverUrl &&
+              !patch.coverUrl.startsWith('blob:') &&
+              !patch.coverUrl.startsWith('data:')
+                ? patch.coverUrl.slice(0, 1000)
+                : undefined,
+          }
+        : {}),
+    };
     const cleanedPatch = Object.fromEntries(
-      Object.entries(patch).filter(([, value]) => value !== undefined)
+      Object.entries(sanitizedPatch).filter(([, value]) => value !== undefined)
     );
+    if (Object.keys(cleanedPatch).length === 0) return;
     await updateDoc(userRef, {
       ...cleanedPatch,
       updatedAt: serverTimestamp(),
@@ -323,12 +376,13 @@ export async function updatePublicProfileInFirestore(
   }
 }
 
-export async function adminSetUserVerifiedInFirestore(uid: string, verified: boolean) {
-  if (!uid || uid === 'official-vybeconnect01') return;
+export async function adminSetUserVerifiedInFirestore(uid: string, _verified: boolean) {
+  if (!uid || !isOfficialVybeAccount({ uid })) return;
   try {
     const userRef = doc(db, 'users', uid);
     await updateDoc(userRef, {
-      verified: Boolean(verified),
+      verified: true,
+      isOfficialAccount: true,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -343,6 +397,8 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
   name?: string;
   bio?: string;
   interests?: string[];
+  avatarUrl?: string;
+  coverUrl?: string;
   avatarInitials?: string;
   verified?: boolean;
   isOfficialAccount?: boolean;
@@ -358,6 +414,10 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
     const snap = await getDoc(doc(db, 'users', cleanUid));
     if (!snap.exists()) return null;
     const data = snap.data();
+    const isOfficial = isOfficialVybeAccount({
+      uid: cleanUid,
+      handle: typeof data.username === 'string' ? data.username : undefined,
+    });
     return {
       uid: cleanUid,
       handle: typeof data.username === 'string' ? data.username : undefined,
@@ -366,10 +426,18 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
       interests: Array.isArray(data.interests)
         ? data.interests.map((i) => String(i)).filter(Boolean)
         : undefined,
+      avatarUrl:
+        typeof data.avatarUrl === 'string' && !data.avatarUrl.startsWith('blob:')
+          ? data.avatarUrl
+          : undefined,
+      coverUrl:
+        typeof data.coverUrl === 'string' && !data.coverUrl.startsWith('blob:')
+          ? data.coverUrl
+          : undefined,
       avatarInitials:
         typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
-      verified: Boolean(data.verified || isOfficialVybeAccount({ uid: cleanUid })),
-      isOfficialAccount: isOfficialVybeAccount({ uid: cleanUid }),
+      verified: isOfficial,
+      isOfficialAccount: isOfficial,
       followersCount:
         typeof data.followersCount === 'number' ? data.followersCount : undefined,
       followingCount:
@@ -395,6 +463,7 @@ export async function resolveUserInFirestore(params: {
   name: string;
   bio?: string;
   interests?: string[];
+  avatarUrl?: string;
   avatarInitials?: string;
   verified: boolean;
   isOfficialAccount: boolean;
@@ -403,15 +472,17 @@ export async function resolveUserInFirestore(params: {
   if (isLikelyFirebaseUid(cleanUid)) {
     const byUid = await fetchPublicCreatorProfileFromFirestore(cleanUid);
     if (byUid) {
+      const isOfficial = Boolean(byUid.isOfficialAccount);
       return {
         uid: byUid.uid,
         handle: byUid.handle || normalizeHandleValue(params.handle) || `@user_${byUid.uid.slice(0, 6)}`,
         name: byUid.name || params.displayName || 'Vybe Creator',
         bio: byUid.bio,
         interests: byUid.interests,
+        avatarUrl: byUid.avatarUrl,
         avatarInitials: byUid.avatarInitials,
-        verified: Boolean(byUid.verified),
-        isOfficialAccount: Boolean(byUid.isOfficialAccount),
+        verified: isOfficial,
+        isOfficialAccount: isOfficial,
       };
     }
   }
@@ -434,15 +505,21 @@ export async function resolveUserInFirestore(params: {
         const d = exactSnap.docs[0];
         const data = d.data();
         const rUid = String(data.uid || d.id);
+        const rHandle = String(data.username || normHandle);
+        const isOfficial = isOfficialVybeAccount({ uid: rUid, handle: rHandle });
         return {
           uid: rUid,
-          handle: String(data.username || normHandle),
+          handle: rHandle,
           name: String(data.displayName || normHandle.replace(/^@/, '')),
           bio: typeof data.bio === 'string' ? data.bio : undefined,
           interests: Array.isArray(data.interests) ? data.interests.map(String) : undefined,
+          avatarUrl:
+            typeof data.avatarUrl === 'string' && !data.avatarUrl.startsWith('blob:')
+              ? data.avatarUrl
+              : undefined,
           avatarInitials: typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
-          verified: Boolean(data.verified || isOfficialVybeAccount({ uid: rUid })),
-          isOfficialAccount: isOfficialVybeAccount({ uid: rUid }),
+          verified: isOfficial,
+          isOfficialAccount: isOfficial,
         };
       }
     }
@@ -456,15 +533,21 @@ export async function resolveUserInFirestore(params: {
       const rHandle = normalizeHandleValue(typeof data.username === 'string' ? data.username : '');
       const rName = String(data.displayName || '').trim().toLowerCase();
       if ((normHandle && rHandle === normHandle) || (normName && rName === normName)) {
+        const resolvedHandle = typeof data.username === 'string' && data.username ? data.username : rHandle;
+        const isOfficial = isOfficialVybeAccount({ uid: rUid, handle: resolvedHandle });
         return {
           uid: rUid,
-          handle: typeof data.username === 'string' && data.username ? data.username : rHandle,
+          handle: resolvedHandle,
           name: String(data.displayName || rHandle.replace(/^@/, '')),
           bio: typeof data.bio === 'string' ? data.bio : undefined,
           interests: Array.isArray(data.interests) ? data.interests.map(String) : undefined,
+          avatarUrl:
+            typeof data.avatarUrl === 'string' && !data.avatarUrl.startsWith('blob:')
+              ? data.avatarUrl
+              : undefined,
           avatarInitials: typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
-          verified: Boolean(data.verified || isOfficialVybeAccount({ uid: rUid })),
-          isOfficialAccount: isOfficialVybeAccount({ uid: rUid }),
+          verified: isOfficial,
+          isOfficialAccount: isOfficial,
         };
       }
     }
@@ -513,7 +596,7 @@ export async function searchUsersInFirestore(
         continue;
       }
 
-      const isOfficial = isOfficialVybeAccount({ uid: rUid });
+      const isOfficial = isOfficialVybeAccount({ uid: rUid, handle });
       results.push({
         uid: rUid,
         handle,
@@ -522,12 +605,16 @@ export async function searchUsersInFirestore(
           typeof data.avatarInitials === 'string' && data.avatarInitials
             ? data.avatarInitials
             : getInitials(name),
+        avatarUrl:
+          typeof data.avatarUrl === 'string' && !data.avatarUrl.startsWith('blob:')
+            ? data.avatarUrl
+            : undefined,
         city: 'Vybe Connect',
         bio: typeof data.bio === 'string' && data.bio ? data.bio : 'Registered on Vybe Connect',
         interests: Array.isArray(data.interests) ? data.interests.map(String).slice(0, 6) : [],
         mutualCount: 0,
         followersCount: typeof data.followersCount === 'number' ? data.followersCount : 0,
-        verified: Boolean(data.verified || isOfficial),
+        verified: isOfficial,
         isOfficialAccount: isOfficial,
         isFollowed: false,
         relationStatus: 'none',
@@ -572,13 +659,20 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
     return;
   }
   const videoId = post.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const isOfficial = isOfficialVybeAccount({ uid, handle: post.handle });
   try {
     await setDoc(doc(db, 'videos', videoId), {
       authorUid: uid,
       authorName: post.authorName.slice(0, 60),
       handle: post.handle.slice(0, 40),
       avatarInitials: post.avatarInitials.slice(0, 4),
-      verified: Boolean(post.verified),
+      ...(post.authorAvatarUrl &&
+      !post.authorAvatarUrl.startsWith('blob:') &&
+      !post.authorAvatarUrl.startsWith('data:')
+        ? { authorAvatarUrl: post.authorAvatarUrl.slice(0, 1000) }
+        : {}),
+      verified: isOfficial,
+      isOfficialAccount: isOfficial,
       caption: post.caption.slice(0, 300),
       sound: post.sound.slice(0, 120),
       category: post.category.slice(0, 40),
@@ -595,6 +689,15 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
         ? { posterUrl: post.posterUrl }
         : {}),
       ...(post.mediaType ? { mediaType: post.mediaType } : {}),
+      ...(post.mediaId ? { mediaId: post.mediaId.slice(0, 128) } : {}),
+      ...(post.storagePath ? { storagePath: post.storagePath.slice(0, 500) } : {}),
+      ...(post.mimeType ? { mimeType: post.mimeType.slice(0, 120) } : {}),
+      ...(typeof post.durationSec === 'number' && Number.isFinite(post.durationSec)
+        ? { durationSec: Math.max(0, post.durationSec) }
+        : {}),
+      ...(typeof post.fileSizeBytes === 'number' && Number.isFinite(post.fileSizeBytes)
+        ? { fileSizeBytes: Math.max(0, Math.round(post.fileSizeBytes)) }
+        : {}),
       likesCount: Math.max(0, Math.round(post.likes)),
       commentsCount: Math.max(0, post.comments.length),
       sharesCount: Math.max(0, Math.round(post.shares)),
@@ -1663,15 +1766,21 @@ export async function loadUserAccountCollections(
 
     const remoteVideos: VybePost[] = vidSnap.docs.map((d) => {
       const data = d.data();
+      const authorUid = String(data.authorUid ?? '');
+      const handle = String(data.handle ?? '@creator');
       return {
         id: d.id,
-        authorUid: String(data.authorUid ?? ''),
+        authorUid,
         authorName: String(data.authorName ?? 'Creator'),
-        handle: String(data.handle ?? '@creator'),
+        handle,
         avatarInitials: String(data.avatarInitials ?? 'VC'),
-        verified: Boolean(data.verified),
+        authorAvatarUrl:
+          typeof data.authorAvatarUrl === 'string' && !data.authorAvatarUrl.startsWith('blob:')
+            ? data.authorAvatarUrl
+            : undefined,
+        verified: isOfficialVybeAccount({ uid: authorUid, handle }),
         followed: false,
-        isMine: data.authorUid === uid,
+        isMine: authorUid === uid,
         caption: String(data.caption ?? ''),
         sound: String(data.sound ?? 'Original Sound'),
         category: String(data.category ?? 'Entertainment'),
@@ -1690,6 +1799,11 @@ export async function loadUserAccountCollections(
             : typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
             ? 'image'
             : undefined,
+        mediaId: typeof data.mediaId === 'string' ? data.mediaId : undefined,
+        storagePath: typeof data.storagePath === 'string' ? data.storagePath : undefined,
+        mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+        durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+        fileSizeBytes: typeof data.fileSizeBytes === 'number' ? data.fileSizeBytes : undefined,
         visualTag: String(data.visualTag ?? 'Vybe Clip'),
         themeIndex: Number(data.themeIndex ?? 0),
         likes: Number(data.likesCount ?? 0),

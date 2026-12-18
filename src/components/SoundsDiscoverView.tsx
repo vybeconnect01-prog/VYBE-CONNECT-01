@@ -23,10 +23,21 @@ import {
   Upload,
   UserPlus,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { CREATOR_MEDIA } from '../assets/creatorMedia';
 import { TOP_CREATORS, TRENDING_SOUNDS, VIBE_THEMES } from '../data/seedData';
+import {
+  claimAudioFocus,
+  clearMediaSession,
+  getPersistedVolume,
+  releaseAudioFocus,
+  setMediaSessionMetadata,
+  setPersistedVolume,
+  subscribeVolumeChange,
+} from '../lib/mediaPlaybackManager';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
 import {
   DiscoveryPreferencesState,
@@ -38,6 +49,7 @@ import {
 } from '../types/vybe';
 import { formatNumber } from '../utils/formatters';
 import { vybeSoundEngine } from '../utils/synthAudio';
+import { UserAvatar } from './UserAvatar';
 
 interface SoundsDiscoverViewProps {
   searchQuery: string;
@@ -161,6 +173,7 @@ export function SoundsDiscoverView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [audioDurationSec, setAudioDurationSec] = useState(0);
+  const [volume, setVolume] = useState<number>(() => getPersistedVolume());
 
   // Track Detail View State
   const [detailTrack, setDetailTrack] = useState<UnifiedMusicTrack | null>(null);
@@ -199,8 +212,10 @@ export function SoundsDiscoverView({
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Hard Stop & Resource Release — triggered on unmount, leaving screen, tab hidden, pagehide
+  // Hard Stop & Resource Release — triggered on unmount, leaving screen, tab hidden, pagehide, or audio focus loss
   const stopPlaybackAndRelease = useCallback(() => {
+    releaseAudioFocus('sounds-discover-player');
+    clearMediaSession();
     vybeSoundEngine.stop();
     usingSynthRef.current = false;
     const el = audioRef.current;
@@ -221,18 +236,23 @@ export function SoundsDiscoverView({
   }, []);
 
   useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        stopPlaybackAndRelease();
-      }
-    };
+    const el = audioRef.current;
+    if (el) {
+      el.volume = volume;
+      el.muted = volume === 0;
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    return subscribeVolumeChange((nextVol) => setVolume(nextVol));
+  }, []);
+
+  useEffect(() => {
     const onPageHide = () => {
       stopPlaybackAndRelease();
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
       stopPlaybackAndRelease();
     };
@@ -569,16 +589,53 @@ export function SoundsDiscoverView({
       const el = audioRef.current;
       const sameTrack = activeTrack?.id === track.id;
 
+      const pauseTrack = () => {
+        el?.pause();
+        vybeSoundEngine.stop();
+        usingSynthRef.current = false;
+        releaseAudioFocus('sounds-discover-player');
+        setIsPlaying(false);
+        setMediaSessionMetadata({
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          artworkUrl: track.coverUrl,
+          playbackState: 'paused',
+        });
+      };
+
+      const startTrackFocus = () => {
+        claimAudioFocus(
+          'sounds-discover-player',
+          () => {
+            el?.pause();
+            vybeSoundEngine.stop();
+            usingSynthRef.current = false;
+            setIsPlaying(false);
+          },
+          { pauseOnHidden: false }
+        );
+        setMediaSessionMetadata({
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          artworkUrl: track.coverUrl,
+          playbackState: 'playing',
+          onPlay: () => handleTogglePlayTrack(track),
+          onPause: pauseTrack,
+        });
+      };
+
       if (sameTrack) {
         if (isPlaying) {
-          el?.pause();
-          vybeSoundEngine.stop();
-          usingSynthRef.current = false;
-          setIsPlaying(false);
+          pauseTrack();
         } else {
+          startTrackFocus();
           if (track.audioUrl && el) {
             vybeSoundEngine.stop();
             usingSynthRef.current = false;
+            el.volume = volume;
+            el.muted = volume === 0;
             void el.play().catch(() => {
               onShowToast?.('Tap play again to start audio.', '🎵');
             });
@@ -592,9 +649,10 @@ export function SoundsDiscoverView({
         return;
       }
 
-      // Starting a different track cleanly resets any prior audio source
+      // Starting a different track cleanly resets any prior audio source and claims focus
       vybeSoundEngine.stop();
       usingSynthRef.current = false;
+      startTrackFocus();
       setActiveTrack(track);
       setCurrentTimeSec(0);
       setAudioDurationSec(track.durationSec || 0);
@@ -603,6 +661,8 @@ export function SoundsDiscoverView({
         el.pause();
         el.src = track.audioUrl;
         el.currentTime = 0;
+        el.volume = volume;
+        el.muted = volume === 0;
         void el.play().catch(() => {
           onShowToast?.('Tap play to start audio playback.', '🎵');
         });
@@ -619,7 +679,7 @@ export function SoundsDiscoverView({
 
       recordTrackPlayIfNeeded(track);
     },
-    [activeTrack?.id, isPlaying, onShowToast, recordTrackPlayIfNeeded]
+    [activeTrack?.id, isPlaying, onShowToast, recordTrackPlayIfNeeded, volume]
   );
 
   const handleOpenTrackDetail = useCallback(
@@ -1431,17 +1491,12 @@ export function SoundsDiscoverView({
                             className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                           >
                             <div className="w-11 h-11 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                              <div className="w-full h-full rounded-full overflow-hidden bg-zinc-900 flex items-center justify-center font-bold text-xs text-white">
-                                {avatarSrc ? (
-                                  <img
-                                    src={avatarSrc}
-                                    alt={c.name}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  c.initials
-                                )}
-                              </div>
+                              <UserAvatar
+                                handle={c.handle}
+                                name={c.name}
+                                src={avatarSrc}
+                                sizeClass="w-full h-full"
+                              />
                             </div>
                             <div className="min-w-0">
                               <div className="text-xs font-bold text-white truncate">
@@ -1557,17 +1612,12 @@ export function SoundsDiscoverView({
                       className="flex items-center gap-2.5 p-2.5 rounded-2xl bg-white/[0.03] border border-white/8 hover:border-vybePurple/60 text-left cursor-pointer transition"
                     >
                       <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                        <div className="w-full h-full rounded-full overflow-hidden bg-zinc-900 flex items-center justify-center text-xs font-bold text-white">
-                          {mc.coverUrl ? (
-                            <img
-                              src={mc.coverUrl}
-                              alt={mc.name}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            mc.name.slice(0, 2).toUpperCase()
-                          )}
-                        </div>
+                        <UserAvatar
+                          handle={mc.handle}
+                          name={mc.name}
+                          src={mc.coverUrl}
+                          sizeClass="w-full h-full"
+                        />
                       </div>
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white truncate">{mc.name}</div>
@@ -1755,6 +1805,31 @@ export function SoundsDiscoverView({
             )}
 
             <div className="flex items-center gap-2 shrink-0">
+              {activeTrack.audioUrl && (
+                <div className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-xl bg-white/5 border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = volume === 0 ? 0.9 : 0;
+                      setPersistedVolume(next);
+                    }}
+                    aria-label={volume === 0 ? 'Unmute music' : 'Mute music'}
+                    className="text-zinc-300 hover:text-vybeCyan cursor-pointer"
+                  >
+                    {volume === 0 ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={volume}
+                    onChange={(e) => setPersistedVolume(Number(e.target.value))}
+                    aria-label="Music playback volume"
+                    className="w-14 accent-vybeCyan cursor-pointer"
+                  />
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => handleTriggerUseSound(activeTrack)}

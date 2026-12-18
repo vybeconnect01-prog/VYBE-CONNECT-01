@@ -1050,8 +1050,23 @@ export function getSqlDb(): DatabaseSync {
       UNIQUE (uid, token)
     );
     CREATE INDEX IF NOT EXISTS idx_user_push_tokens_uid ON user_push_tokens(uid, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS media_events (
+      id TEXT PRIMARY KEY,
+      owner_uid TEXT NOT NULL DEFAULT '',
+      event_type TEXT NOT NULL,
+      media_id TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL DEFAULT 'vybe_persistent_server',
+      bytes INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_events_type_created ON media_events(event_type, created_at DESC);
   `);
   ensureColumnExists(db, 'private_media_files', 'recipient_uid', 'TEXT');
+  ensureColumnExists(db, 'media_assets', 'storage_provider', "TEXT NOT NULL DEFAULT 'vybe_persistent_server'");
+  ensureColumnExists(db, 'media_assets', 'category', "TEXT NOT NULL DEFAULT ''");
 
   dbInstance = db;
   dbInstancePath = targetDbPath;

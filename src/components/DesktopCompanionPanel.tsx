@@ -100,11 +100,8 @@ export function DesktopCompanionPanel({
             </div>
             <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 max-w-[130px] min-w-0">
               <span className="truncate">{activePost.handle}</span>
-              {activePost.verified && (
-                <VerifiedBadge
-                  size="xs"
-                  isOfficial={isOfficialVybeAccount({ uid: activePost.authorUid })}
-                />
+              {isOfficialVybeAccount({ uid: activePost.authorUid, handle: activePost.handle }) && (
+                <VerifiedBadge size="xs" isOfficial />
               )}
             </span>
           </div>
@@ -125,13 +122,8 @@ export function DesktopCompanionPanel({
                       <span className="text-[11px] font-bold text-zinc-300 truncate">
                         {c.user}
                       </span>
-                      {(c.verified || isOfficialVybeAccount({ uid: c.uid })) && (
-                        <VerifiedBadge
-                          size="xs"
-                          isOfficial={Boolean(
-                            c.isOfficialAccount || isOfficialVybeAccount({ uid: c.uid })
-                          )}
-                        />
+                      {isOfficialVybeAccount({ uid: c.uid, handle: c.user }) && (
+                        <VerifiedBadge size="xs" isOfficial />
                       )}
                       <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
                     </div>

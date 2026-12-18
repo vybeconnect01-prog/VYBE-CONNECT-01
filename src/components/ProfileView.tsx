@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { PREMIUM_PROFILE_THEMES } from '../data/premiumConfig';
@@ -295,11 +296,8 @@ export function ProfileView({
           <span className="font-display font-extrabold text-base text-white truncate">
             {user.name}
           </span>
-          {user.verified && (
-            <VerifiedBadge
-              size="sm"
-              isOfficial={isOfficialVybeAccount({ uid: user.uid })}
-            />
+          {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
+            <VerifiedBadge size="sm" isOfficial />
           )}
           {showPremiumBadge && (
             <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
@@ -446,17 +444,15 @@ export function ProfileView({
               title="Tap to open phone gallery and upload profile photo"
               className={`group relative block w-24 h-24 sm:w-28 sm:h-28 rounded-full p-1 ring-4 ring-[#10101B] hover:brightness-110 active:scale-95 transition cursor-pointer shrink-0 ${avatarRingClass}`}
             >
-              <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-2xl sm:text-3xl text-white overflow-hidden">
-                {user.avatarUrl ? (
-                  <img
-                    src={user.avatarUrl}
-                    alt={`${user.name} profile`}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  initials
-                )}
-              </div>
+              <UserAvatar
+                uid={user.uid}
+                handle={user.handle}
+                name={user.name}
+                src={user.avatarUrl}
+                alt={`${user.name} profile`}
+                sizeClass="w-full h-full"
+                imgClassName="text-2xl sm:text-3xl font-display font-extrabold"
+              />
               <span className="pointer-events-none absolute bottom-0.5 right-0.5 z-10 w-7 h-7 rounded-full bg-vybePurple border-2 border-[#10101B] flex items-center justify-center text-white shadow-md group-hover:scale-105 transition">
                 <Camera className="w-3.5 h-3.5" />
               </span>
@@ -525,11 +521,8 @@ export function ProfileView({
                 <h1 className="font-display font-extrabold text-xl sm:text-2xl text-white">
                   {user.name}
                 </h1>
-                {user.verified && (
-                  <VerifiedBadge
-                    size="lg"
-                    isOfficial={isOfficialVybeAccount({ uid: user.uid })}
-                  />
+                {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
+                  <VerifiedBadge size="lg" isOfficial />
                 )}
                 {showPremiumBadge && (
                   <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
@@ -537,7 +530,7 @@ export function ProfileView({
               </div>
               <div className="inline-flex items-center gap-1 text-xs font-bold text-vybeCyan mt-0.5">
                 <span>{user.handle}</span>
-                {user.verified && isOfficialVybeAccount({ uid: user.uid }) && (
+                {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
                   <VerifiedBadge size="xs" isOfficial />
                 )}
               </div>

@@ -22,6 +22,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { CreatorProfileData, VybePost } from '../types/vybe';
@@ -199,11 +200,8 @@ export function CreatorProfileView({
           <span className="font-display font-extrabold text-sm text-white truncate">
             {creator.name}
           </span>
-          {creator.verified && (
-            <VerifiedBadge
-              size="sm"
-              isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
-            />
+          {isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle }) && (
+            <VerifiedBadge size="sm" isOfficial />
           )}
         </div>
 
@@ -262,19 +260,14 @@ export function CreatorProfileView({
           {/* Overlapping Circular Avatar & Action Row */}
           <div className="relative -mt-12 sm:-mt-14 flex flex-wrap items-end justify-between gap-3">
             <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full vybe-gradient-bg p-1 ring-4 ring-[#10101B] shadow-[0_0_24px_rgba(160,32,240,0.3)] shrink-0">
-              <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center font-display font-extrabold text-2xl sm:text-3xl text-white">
-                {showAvatarImg ? (
-                  <img
-                    src={creator.avatarUrl}
-                    alt={creator.name}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarFailed(true)}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  displayInitials
-                )}
-              </div>
+              <UserAvatar
+                uid={creator.uid}
+                handle={creator.handle}
+                name={creator.name}
+                src={showAvatarImg ? creator.avatarUrl : undefined}
+                sizeClass="w-full h-full"
+                imgClassName="font-display font-extrabold text-2xl sm:text-3xl"
+              />
             </div>
 
             <div className="flex flex-wrap items-center gap-2 pb-1">
@@ -369,16 +362,13 @@ export function CreatorProfileView({
                 <h1 className="font-display font-extrabold text-xl sm:text-2xl text-white">
                   {creator.name}
                 </h1>
-                {creator.verified && (
-                  <VerifiedBadge
-                    size="lg"
-                    isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
-                  />
+                {isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle }) && (
+                  <VerifiedBadge size="lg" isOfficial />
                 )}
               </div>
               <div className="inline-flex items-center gap-1 text-xs font-bold text-vybeCyan mt-0.5">
                 <span>{creator.handle}</span>
-                {creator.verified && isOfficialVybeAccount({ uid: creator.uid }) && (
+                {isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle }) && (
                   <VerifiedBadge size="xs" isOfficial />
                 )}
               </div>

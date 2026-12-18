@@ -159,7 +159,7 @@ export const INITIAL_POSTS: VybePost[] = [
     handle: '@zuri_decks',
     avatarInitials: 'ZD',
     authorAvatarUrl: CREATOR_MEDIA.zuriRooftop,
-    verified: true,
+    verified: false,
     followed: false,
     isMine: false,
     caption:
@@ -190,7 +190,7 @@ export const INITIAL_POSTS: VybePost[] = [
     handle: '@dj_kairo_nbo',
     avatarInitials: 'DK',
     authorAvatarUrl: CREATOR_MEDIA.nairobiSkyline,
-    verified: true,
+    verified: false,
     followed: true,
     isMine: false,
     caption:
@@ -220,7 +220,7 @@ export const INITIAL_POSTS: VybePost[] = [
     handle: '@tobiwaves',
     avatarInitials: 'TW',
     authorAvatarUrl: CREATOR_MEDIA.tobiStudio,
-    verified: true,
+    verified: false,
     followed: true,
     isMine: false,
     caption:
@@ -307,7 +307,7 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Amapiano & Rooftop Sets',
     views: '4.8M',
     engagementRate: '11.4%',
-    verified: true,
+    verified: false,
   },
   {
     uid: 'creator-nbo',
@@ -318,7 +318,7 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Nairobi Afro-House Live',
     views: '3.6M',
     engagementRate: '9.8%',
-    verified: true,
+    verified: false,
   },
   {
     uid: 'creator-tobi',
@@ -329,7 +329,7 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Bedroom Studio Beats',
     views: '2.9M',
     engagementRate: '10.2%',
-    verified: true,
+    verified: false,
   },
   {
     uid: 'creator-mila',
@@ -387,7 +387,7 @@ export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
     bio: 'Amapiano DJ & live rooftop set producer out of Maboneng. Always open to collaborating with vocalists and visual artists.',
     avatarUrl: CREATOR_MEDIA.zuriRooftop,
     avatarInitials: 'ZD',
-    verified: true,
+    verified: false,
     city: 'Johannesburg, ZA',
     country: 'South Africa',
     specialty: 'Amapiano & Rooftop Sets',
@@ -403,7 +403,7 @@ export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
     bio: 'Nairobi Afro-House selector & live skyline session host curating late-night electronic sets across East Africa.',
     avatarUrl: CREATOR_MEDIA.nairobiSkyline,
     avatarInitials: 'DK',
-    verified: true,
+    verified: false,
     city: 'Nairobi, KE',
     country: 'Kenya',
     specialty: 'Nairobi Afro-House Live',
@@ -419,7 +419,7 @@ export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
     bio: 'Bedroom studio synth architect crafting Afro-synth grooves, stems, and creator production breakdowns.',
     avatarUrl: CREATOR_MEDIA.tobiStudio,
     avatarInitials: 'TW',
-    verified: true,
+    verified: false,
     city: 'Lagos, NG',
     country: 'Nigeria',
     specialty: 'Bedroom Studio Beats',
@@ -459,7 +459,7 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Zulu',
     bio: 'Amapiano DJ & live set producer. Always open to collaborating with vocalists and visual artists.',
     interests: ['Music', 'Entertainment', 'Creativity'],
-    verified: true,
+    verified: false,
     status: 'none',
   },
   {
@@ -474,7 +474,7 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Swahili',
     bio: 'Tech founder & EdTech storyteller building digital skills communities in East Africa.',
     interests: ['Technology', 'Education', 'Business'],
-    verified: true,
+    verified: false,
     status: 'none',
   },
   {
@@ -594,7 +594,7 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
         senderUid: OFFICIAL_VYBE_UID,
         sender: OFFICIAL_VYBE_HANDLE,
         senderVerified: true,
-        text: 'Welcome to Vybe Connect! This is the official verified Vybe Connect 01 (@vybeconnect01) account for platform updates, creator programs, and safety notices.',
+        text: 'Welcome to Vybe Connect! This is the official verified Vybe Connect (@vybeconnect01) account for platform updates, creator programs, and safety notices.',
         time: 'Official',
         isMe: false,
         messageType: 'text',
@@ -608,7 +608,7 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     name: 'Zuri Decks',
     initials: 'ZD',
     avatarUrl: CREATOR_MEDIA.zuriRooftop,
-    verified: true,
+    verified: false,
     isOnline: false,
     needsWave: true,
     preview: 'Say hi to Zuri Decks 👋',
@@ -616,8 +616,8 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     unread: true,
     unreadCount: 2,
     messages: [
-      { id: 'm1', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: true, text: 'Hey! Loved your energy on the feed.', time: '14m', isMe: false, messageType: 'text' },
-      { id: 'm2', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: true, text: 'Yo! Let’s collab on the #Amapiano rooftop live stream 🔥', time: '12m', isMe: false, messageType: 'text' },
+      { id: 'm1', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: false, text: 'Hey! Loved your energy on the feed.', time: '14m', isMe: false, messageType: 'text' },
+      { id: 'm2', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: false, text: 'Yo! Let’s collab on the #Amapiano rooftop live stream 🔥', time: '12m', isMe: false, messageType: 'text' },
     ],
   },
   {
@@ -627,14 +627,14 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     name: 'DJ Kairo',
     initials: 'DK',
     avatarUrl: CREATOR_MEDIA.nairobiSkyline,
-    verified: true,
+    verified: false,
     isOnline: false,
     preview: 'Seen',
     time: '1h',
     unread: false,
     unreadCount: 0,
     messages: [
-      { id: 'm3', senderUid: 'creator-nbo', sender: '@dj_kairo_nbo', senderVerified: true, text: 'Thanks for tuning into the Nairobi live set 🙌', time: '1h', isMe: false, messageType: 'text' },
+      { id: 'm3', senderUid: 'creator-nbo', sender: '@dj_kairo_nbo', senderVerified: false, text: 'Thanks for tuning into the Nairobi live set 🙌', time: '1h', isMe: false, messageType: 'text' },
     ],
   },
   {
@@ -644,14 +644,14 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     name: 'Tobi Waves',
     initials: 'TW',
     avatarUrl: CREATOR_MEDIA.tobiStudio,
-    verified: true,
+    verified: false,
     isOnline: false,
     preview: 'Reacted ❤️ to your message',
     time: '11 Nov',
     unread: false,
     unreadCount: 0,
     messages: [
-      { id: 'm4', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: true, text: 'Mastered the Afro-synth bounce—ready for tonight!', time: '11 Nov', isMe: false, messageType: 'text' },
+      { id: 'm4', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: false, text: 'Mastered the Afro-synth bounce—ready for tonight!', time: '11 Nov', isMe: false, messageType: 'text' },
     ],
   },
   {
@@ -682,7 +682,7 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     unread: false,
     unreadCount: 0,
     messages: [
-      { id: 'm5', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: true, text: 'Uploaded the new synth stems for Friday!', time: '4h', isMe: false, messageType: 'file' },
+      { id: 'm5', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: false, text: 'Uploaded the new synth stems for Friday!', time: '4h', isMe: false, messageType: 'file' },
     ],
   },
   {
@@ -691,7 +691,7 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     handle: '@amina.ke',
     name: 'Amina Hassan',
     initials: 'AH',
-    verified: true,
+    verified: false,
     isOnline: false,
     isRequest: true,
     needsWave: true,
@@ -700,16 +700,16 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     unread: true,
     unreadCount: 1,
     messages: [
-      { id: 'm6', senderUid: 'creator_amina_ke', sender: '@amina.ke', senderVerified: true, text: 'Would love to invite you to Nairobi Builders Demo Day!', time: '3h', isMe: false, messageType: 'text' },
+      { id: 'm6', senderUid: 'creator_amina_ke', sender: '@amina.ke', senderVerified: false, text: 'Would love to invite you to Nairobi Builders Demo Day!', time: '3h', isMe: false, messageType: 'text' },
     ],
   },
 ];
 
 export const SAMPLE_LIVE_MESSAGES: Omit<LiveChatMessage, 'id'>[] = [
   { uid: OFFICIAL_VYBE_UID, user: OFFICIAL_VYBE_HANDLE, verified: true, isOfficialAccount: true, text: 'Welcome to the official live stage! Keep the vibes respectful.' },
-  { uid: 'creator-zuri', user: '@zuri_decks', verified: true, text: 'Joburg × Nairobi in the building!! 🔥' },
+  { uid: 'creator-zuri', user: '@zuri_decks', verified: false, text: 'Joburg × Nairobi in the building!! 🔥' },
   { user: '@kairo_fan', verified: false, text: 'Play that Afro-Tech remix next!' },
-  { uid: 'creator_amina_ke', user: '@amina.ke', verified: true, text: 'Vibes are immaculate tonight ✨' },
+  { uid: 'creator_amina_ke', user: '@amina.ke', verified: false, text: 'Vibes are immaculate tonight ✨' },
   { user: '@dev_sam', verified: false, text: 'Just dropped a follow 🙌' },
   { user: '@tasha_v', verified: false, text: 'Dropping Diamonds for the set 💎' },
 ];

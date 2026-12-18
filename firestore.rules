@@ -40,12 +40,16 @@ service cloud.firestore {
       );
     }
 
+    function isOfficialAuth() {
+      return isVerifiedUser() && request.auth.token.email == 'vybeconnect01@gmail.com';
+    }
+
     // Validation Blueprints
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'username', 'displayName', 'subscriptionTier', 'accountStatus', 'createdAt']) &&
         data.keys().hasOnly([
-          'uid', 'username', 'displayName', 'bio', 'avatarInitials', 'interests',
-          'followersCount', 'followingCount', 'likesCount', 'verified',
+          'uid', 'username', 'displayName', 'bio', 'avatarInitials', 'avatarUrl', 'coverUrl',
+          'interests', 'followersCount', 'followingCount', 'likesCount', 'verified', 'isOfficialAccount',
           'ageVerified', 'subscriptionTier', 'accountStatus', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
@@ -53,11 +57,14 @@ service cloud.firestore {
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
         (!('bio' in data) || (data.bio is string && data.bio.size() <= 240)) &&
         (!('avatarInitials' in data) || (data.avatarInitials is string && data.avatarInitials.size() <= 4)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 2000)) &&
+        (!('coverUrl' in data) || (data.coverUrl is string && data.coverUrl.size() <= 2000)) &&
         (!('interests' in data) || (data.interests is list && data.interests.size() <= 10 && (data.interests.size() == 0 || data.interests[0] is string))) &&
         (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0)) &&
         (!('followingCount' in data) || (data.followingCount is int && data.followingCount >= 0)) &&
         (!('likesCount' in data) || (data.likesCount is int && data.likesCount >= 0)) &&
         (!('verified' in data) || data.verified is bool) &&
+        (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
         (!('ageVerified' in data) || data.ageVerified is bool) &&
         data.subscriptionTier in ['free', 'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus', 'basic', 'pro', 'ultimate'] &&
         data.accountStatus in ['active', 'suspended'] &&
@@ -83,20 +90,30 @@ service cloud.firestore {
     function isValidVideo(data) {
       return data.keys().hasAll(['authorUid', 'authorName', 'handle', 'caption', 'status', 'createdAt']) &&
         data.keys().hasOnly([
-          'authorUid', 'authorName', 'handle', 'avatarInitials', 'verified',
-          'caption', 'sound', 'category', 'mediaUrl', 'posterUrl', 'mediaType', 'visualTag', 'themeIndex',
+          'authorUid', 'authorName', 'authorAvatarUrl', 'handle', 'avatarInitials', 'verified', 'isOfficialAccount',
+          'caption', 'sound', 'category', 'mediaUrl', 'posterUrl', 'mediaType', 'mediaId', 'storagePath',
+          'mimeType', 'durationSec', 'fileSizeBytes', 'visualTag', 'themeIndex',
           'hashtags', 'likesCount', 'commentsCount', 'sharesCount', 'savesCount', 'viewsCount',
           'status', 'createdAt', 'updatedAt'
         ]) &&
         data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+        (!('authorAvatarUrl' in data) || (data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 2000)) &&
         data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
+        (!('avatarInitials' in data) || (data.avatarInitials is string && data.avatarInitials.size() <= 4)) &&
+        (!('verified' in data) || data.verified is bool) &&
+        (!('isOfficialAccount' in data) || data.isOfficialAccount is bool) &&
         data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 300 &&
         (!('sound' in data) || (data.sound is string && data.sound.size() <= 120)) &&
         (!('category' in data) || (data.category is string && data.category.size() <= 40)) &&
-        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000)) &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2000)) &&
         (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 200000)) &&
         (!('mediaType' in data) || data.mediaType in ['image', 'video']) &&
+        (!('mediaId' in data) || (data.mediaId is string && data.mediaId.size() <= 128)) &&
+        (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 500)) &&
+        (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120)) &&
+        (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 7200)) &&
+        (!('fileSizeBytes' in data) || (data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 200000000)) &&
         (!('visualTag' in data) || (data.visualTag is string && data.visualTag.size() <= 60)) &&
         (!('themeIndex' in data) || (data.themeIndex is int && data.themeIndex >= 0 && data.themeIndex <= 10)) &&
         (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 10 && (data.hashtags.size() == 0 || data.hashtags[0] is string))) &&
@@ -368,6 +385,8 @@ service cloud.firestore {
         isValidUserProfile(incoming()) &&
         incoming().uid == request.auth.uid &&
         incoming().verified == false &&
+        (!('isOfficialAccount' in incoming()) || incoming().isOfficialAccount == false) &&
+        (isOfficialAuth() || !incoming().username.lower().matches('^@?vybeconnect(01)?$')) &&
         incoming().accountStatus == 'active' &&
         incoming().subscriptionTier == 'free' &&
         incoming().createdAt == request.time;
@@ -375,11 +394,17 @@ service cloud.firestore {
         isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt && (
-          isAdmin() || (
+          (
+            isAdmin() &&
+            incoming().get('verified', false) == (userId == request.auth.uid && isOfficialAuth()) &&
+            incoming().get('isOfficialAccount', false) == (userId == request.auth.uid && isOfficialAuth())
+          ) || (
             isOwner(userId) &&
             incoming().verified == existing().verified &&
+            incoming().get('isOfficialAccount', false) == existing().get('isOfficialAccount', false) &&
             incoming().accountStatus == existing().accountStatus &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'followingCount', 'updatedAt']) &&
+            (isOfficialAuth() || !incoming().username.lower().matches('^@?vybeconnect(01)?$')) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'avatarUrl', 'coverUrl', 'followingCount', 'updatedAt']) &&
             incoming().updatedAt == request.time
           )
         );
@@ -428,18 +453,22 @@ service cloud.firestore {
       allow create: if isValidId(videoId) && isVerifiedUser() &&
         isValidVideo(incoming()) &&
         incoming().authorUid == request.auth.uid &&
+        incoming().get('verified', false) == isOfficialAuth() &&
+        incoming().get('isOfficialAccount', false) == isOfficialAuth() &&
         incoming().status == 'published' &&
         incoming().createdAt == request.time;
       allow update: if isValidId(videoId) && isVerifiedUser() &&
         isValidVideo(incoming()) &&
         incoming().authorUid == existing().authorUid &&
-        incoming().createdAt == existing().createdAt && (
+        incoming().createdAt == existing().createdAt &&
+        incoming().get('verified', false) == existing().get('verified', false) &&
+        incoming().get('isOfficialAccount', false) == existing().get('isOfficialAccount', false) && (
           isAdmin() || (
             incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'sharesCount', 'savesCount', 'viewsCount', 'updatedAt']) &&
             incoming().updatedAt == request.time
           ) || (
             existing().authorUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'hashtags', 'sound', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'hashtags', 'sound', 'authorAvatarUrl', 'updatedAt']) &&
             incoming().updatedAt == request.time
           )
         );

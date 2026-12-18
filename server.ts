@@ -41,6 +41,7 @@ import {
   chargeVideoCallCoins,
   checkServerHandleAvailability,
   claimCreatorRewardsFromViews,
+  cleanupOrphanedMediaAssets,
   clearHashedContactRegistration,
   clearSecurityVerifyFailures,
   confirmCallConsent,
@@ -68,6 +69,7 @@ import {
   getAdminFinancialReport,
   getAdminFinancialSummary,
   getAdminPremiumOverview,
+  getAdminStorageSummary,
   getBiometricProfileRecord,
   getCallRatesSummary,
   getCallSessionById,
@@ -141,6 +143,7 @@ import {
   purchaseCreatorShopItem,
   readMediaBlobMirror,
   reconcilePaymentCreditReversal,
+  recordMediaStorageEvent,
   recordProfileVisit,
   recordSecurityVerifyFailure,
   recordStoredSoundPlay,
@@ -891,6 +894,19 @@ export async function startServer(options?: StartServerOptions) {
     if (ATTACHMENT_DOWNLOAD_EXTS.has(ext)) {
       extraHeaders['Content-Disposition'] = 'attachment';
     }
+    if (req.method === 'GET') {
+      try {
+        const sizeBytes = fs.statSync(fullPath).size;
+        recordMediaStorageEvent({
+          eventType: 'byte_range_served',
+          category: 'public_upload',
+          provider: 'vybe_persistent_server',
+          bytes: Math.min(sizeBytes, 4 * 1024 * 1024),
+        });
+      } catch {
+        // non-fatal telemetry
+      }
+    }
     sendFileWithByteRange(req, res, fullPath, contentType, extraHeaders);
   };
 
@@ -1211,6 +1227,14 @@ export async function startServer(options?: StartServerOptions) {
             preserveOriginal: true,
           });
           if (!processed.ok || !processed.outputFileName || !processed.outputFullPath || !processed.storagePath) {
+            recordMediaStorageEvent({
+              ownerUid: uid,
+              eventType: 'transcode_failed',
+              category: 'videos',
+              provider: 'vybe_persistent_server',
+              bytes: req.body.length,
+              errorMessage: processed.error || 'Video transcoding failed',
+            });
             res.status(processed.statusCode || 422).json({
               error: processed.error || 'Video format is invalid or could not be processed to MP4 (H.264/AAC).',
             });
@@ -1263,6 +1287,16 @@ export async function startServer(options?: StartServerOptions) {
             durationSec: processed.durationSec,
             transcoded: Boolean(processed.transcoded),
             status: 'ready',
+            storageProvider: 'vybe_persistent_server',
+            category: 'videos',
+          });
+          recordMediaStorageEvent({
+            ownerUid: uid,
+            eventType: 'upload_ok',
+            mediaId: asset.id,
+            category: 'videos',
+            provider: 'vybe_persistent_server',
+            bytes: asset.sizeBytes,
           });
 
           res.status(201).json({
@@ -1291,7 +1325,15 @@ export async function startServer(options?: StartServerOptions) {
             e2eeEncrypted: false,
           });
           return;
-        } catch {
+        } catch (uploadErr) {
+          recordMediaStorageEvent({
+            ownerUid: uid,
+            eventType: 'upload_failed',
+            category: 'videos',
+            provider: 'vybe_persistent_server',
+            bytes: req.body.length,
+            errorMessage: uploadErr instanceof Error ? uploadErr.message : 'Server failed to process uploaded video',
+          });
           res.status(500).json({ error: 'Server failed to process uploaded video. Please retry.' });
           return;
         }
@@ -1626,6 +1668,100 @@ export async function startServer(options?: StartServerOptions) {
 
   app.use(express.json({ limit: '1mb' }));
 
+  app.post(
+    '/api/media/register-cloud',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        url?: string;
+        storagePath?: string;
+        posterUrl?: string;
+        posterStoragePath?: string;
+        kind?: string;
+        visibility?: string;
+        category?: string;
+        originalName?: string;
+        mimeType?: string;
+        sizeBytes?: number;
+        sha256?: string;
+        durationSec?: number;
+        width?: number;
+        height?: number;
+      };
+      const cleanUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      const cleanPath = typeof body.storagePath === 'string' ? body.storagePath.trim() : '';
+      if (!cleanUrl.startsWith('https://') || !cleanPath) {
+        res.status(400).json({ error: 'Valid permanent HTTPS cloud URL and storagePath are required.' });
+        return;
+      }
+      const kind: 'video' | 'image' | 'audio' | 'file' =
+        body.kind === 'video' || body.kind === 'image' || body.kind === 'audio' ? body.kind : 'file';
+      const visibility: 'public' | 'private' = body.visibility === 'private' ? 'private' : 'public';
+      const sizeBytes = Math.max(0, Math.round(Number(body.sizeBytes ?? 0)));
+      const asset = upsertMediaAsset({
+        id: `med_cloud_${crypto.randomBytes(8).toString('hex')}`,
+        ownerUid: uid,
+        visibility,
+        kind,
+        storagePath: cleanPath.slice(0, 400),
+        playbackUrl: cleanUrl.slice(0, 1800),
+        thumbnailPath:
+          typeof body.posterStoragePath === 'string' ? body.posterStoragePath.slice(0, 400) : undefined,
+        thumbnailUrl:
+          typeof body.posterUrl === 'string' && body.posterUrl.startsWith('https://')
+            ? body.posterUrl.slice(0, 1800)
+            : undefined,
+        originalName:
+          typeof body.originalName === 'string' && body.originalName.trim()
+            ? body.originalName.trim().slice(0, 200)
+            : 'cloud_upload',
+        mimeType:
+          typeof body.mimeType === 'string' && body.mimeType.trim()
+            ? body.mimeType.trim().slice(0, 120)
+            : 'application/octet-stream',
+        sizeBytes,
+        sha256:
+          typeof body.sha256 === 'string' && body.sha256.trim()
+            ? body.sha256.trim().slice(0, 128)
+            : crypto.randomBytes(16).toString('hex'),
+        durationSec:
+          typeof body.durationSec === 'number' && Number.isFinite(body.durationSec)
+            ? body.durationSec
+            : undefined,
+        width:
+          typeof body.width === 'number' && Number.isFinite(body.width) ? body.width : undefined,
+        height:
+          typeof body.height === 'number' && Number.isFinite(body.height) ? body.height : undefined,
+        transcoded: false,
+        status: 'ready',
+        storageProvider: 'firebase_storage',
+        category:
+          typeof body.category === 'string' && body.category.trim()
+            ? body.category.trim().slice(0, 40)
+            : kind,
+      });
+      recordMediaStorageEvent({
+        ownerUid: uid,
+        eventType: 'upload_ok',
+        mediaId: asset.id,
+        category: asset.category || kind,
+        provider: 'firebase_storage',
+        bytes: sizeBytes,
+      });
+      res.status(201).json({
+        mediaId: asset.id,
+        url: asset.playbackUrl,
+        storageProvider: 'firebase_storage',
+      });
+    }
+  );
+
   // Health & provider configuration status
   app.get('/api/health', (_req, res) => {
     const paystackKeyInfo = inspectPaystackSecretKey();
@@ -1729,19 +1865,35 @@ export async function startServer(options?: StartServerOptions) {
     }
   );
 
-  app.get('/api/sounds/file/:id', (req, res) => {
+  const handleServeSoundFile = (req: Request, res: Response) => {
     const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
     const info = getStoredSoundFileInfo(soundId);
     if (!info) {
       res.status(404).json({ error: 'Audio track not found.' });
       return;
     }
-    res.setHeader('Content-Type', info.mimeType);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'public, max-age=604800');
-    res.sendFile(info.resolvedPath);
-  });
+    if (req.method === 'GET') {
+      try {
+        const sz = fs.statSync(info.resolvedPath).size;
+        recordMediaStorageEvent({
+          eventType: 'byte_range_served',
+          mediaId: soundId,
+          category: 'audio',
+          provider: 'vybe_persistent_server',
+          bytes: Math.min(sz, 2 * 1024 * 1024),
+        });
+      } catch {
+        // ignore telemetry failure
+      }
+    }
+    sendFileWithByteRange(req, res, info.resolvedPath, info.mimeType, {
+      'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': 'public, max-age=604800',
+    });
+  };
+  app.get('/api/sounds/file/:id', handleServeSoundFile);
+  app.head('/api/sounds/file/:id', handleServeSoundFile);
 
   app.get('/api/sounds/:id', async (req: Request, res: Response) => {
     const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -4846,6 +4998,39 @@ export async function startServer(options?: StartServerOptions) {
         return;
       }
       res.json(verifyLedgerAndAuditIntegrity());
+    }
+  );
+
+  app.get(
+    '/api/admin/storage/summary',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json({ summary: getAdminStorageSummary() });
+    }
+  );
+
+  app.post(
+    '/api/admin/storage/cleanup-orphans',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const result = cleanupOrphanedMediaAssets({
+        uploadsDir,
+        privateUploadsDir,
+      });
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybeconnect01',
+        action: 'storage_orphan_cleanup',
+        targetType: 'media_storage',
+        targetId: 'orphan_sweep',
+        details: result,
+      });
+      res.json({ ok: true, ...result, summary: getAdminStorageSummary() });
     }
   );
 

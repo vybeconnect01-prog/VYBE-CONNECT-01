@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { isLikelyFirebaseUid } from '../utils/conversation';
 import { searchUsersInFirestore } from '../lib/vybeFirestore';
@@ -605,32 +606,21 @@ export function GlobalSearchBar({
                               className="min-w-0 flex-1 flex items-center gap-2.5 text-left cursor-pointer"
                             >
                               <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-                                <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center text-[11px] font-bold text-white">
-                                  {showAvatar ? (
-                                    <img
-                                      src={u.avatarUrl}
-                                      alt={u.name}
-                                      referrerPolicy="no-referrer"
-                                      onError={() =>
-                                        setFailedAvatars((prev) => ({
-                                          ...prev,
-                                          [u.handle.toLowerCase()]: true,
-                                        }))
-                                      }
-                                      className="w-full h-full object-cover"
-                                    />
-                                  ) : (
-                                    u.initials
-                                  )}
-                                </div>
+                                <UserAvatar
+                                  uid={u.uid}
+                                  handle={u.handle}
+                                  name={u.name}
+                                  src={showAvatar ? u.avatarUrl : undefined}
+                                  sizeClass="w-full h-full"
+                                />
                               </div>
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1 min-w-0">
                                   <span className="text-xs font-bold text-white truncate">
                                     {u.name}
                                   </span>
-                                  {u.verified && (
-                                    <VerifiedBadge size="xs" isOfficial={Boolean(u.isOfficialAccount)} />
+                                  {isOfficialVybeAccount({ uid: u.uid, handle: u.handle }) && (
+                                    <VerifiedBadge size="xs" isOfficial />
                                   )}
                                 </div>
                                 <div className="text-[11px] text-vybeCyan truncate">

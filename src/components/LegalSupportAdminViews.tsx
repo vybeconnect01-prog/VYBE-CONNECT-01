@@ -10,12 +10,14 @@ import {
   Coins,
   Compass,
   Crown,
+  Database,
   Download,
   Eye,
   FileCheck2,
   FileText,
   Flag,
   Gift,
+  HardDrive,
   HelpCircle,
   History,
   KeyRound,
@@ -62,7 +64,6 @@ import {
 } from '../data/legalDocuments';
 import { COIN_PACKAGES, HELP_FAQS } from '../data/seedData';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
-import { adminSetUserVerifiedInFirestore } from '../lib/vybeFirestore';
 import { VerifiedBadge } from './VerifiedBadge';
 import { isOfficialVybeAccount } from '../utils/verification';
 import {
@@ -1572,8 +1573,38 @@ export function AdminDashboardView({
   onReconcileTransaction,
 }: AdminDashboardViewProps) {
   const [tab, setTab] = useState<
-    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'discovery' | 'logs'
+    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'discovery' | 'storage' | 'logs'
   >('catalog');
+  const [storageSummary, setStorageSummary] = useState<{
+    totalBytesUsed: number;
+    totalFilesCount: number;
+    storageBudgetBytes: number;
+    usagePercent: number;
+    alertThresholdPercent: number;
+    quotaAlertActive: boolean;
+    breakdownByCategory: Array<{ category: string; count: number; bytes: number }>;
+    breakdownByProvider: Array<{ provider: string; count: number; bytes: number }>;
+    dailyUploadActivity: Array<{ date: string; uploads: number; bytes: number; failed: number }>;
+    failedUploadsCount: number;
+    processingErrorsCount: number;
+    bandwidthBytesServed: number;
+    orphanCount: number;
+    orphanBytes: number;
+    estimatedMonthlyStorageCostUsd: number;
+    estimatedMonthlyBandwidthCostUsd: number;
+    recentEvents: Array<{
+      id: string;
+      eventType: string;
+      category: string;
+      provider: string;
+      bytes: number;
+      errorMessage: string;
+      createdAt: string;
+    }>;
+  } | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageCleanupBusy, setStorageCleanupBusy] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [discoveryAnalytics, setDiscoveryAnalytics] = useState<AdminDiscoveryAnalytics | null>(null);
   const [discoveryAnalyticsLoading, setDiscoveryAnalyticsLoading] = useState(false);
   const [premiumOverview, setPremiumOverview] = useState<AdminPremiumOverview | null>(null);
@@ -1841,6 +1872,19 @@ export function AdminDashboardView({
             }
           }
           if (!cancelled) setDiscoveryAnalyticsLoading(false);
+        }
+        if (tab === 'storage') {
+          setStorageLoading(true);
+          const storRes = await fetch('/api/admin/storage/summary', { headers });
+          if (storRes.ok && !cancelled) {
+            const sData = (await storRes.json()) as {
+              summary?: typeof storageSummary;
+            };
+            if (sData.summary) {
+              setStorageSummary(sData.summary);
+            }
+          }
+          if (!cancelled) setStorageLoading(false);
         }
       } catch {
         if (!cancelled) {
@@ -2294,6 +2338,7 @@ export function AdminDashboardView({
             { id: 'users' as const, label: 'Users & Promos' },
             { id: 'vybe_plus' as const, label: 'VYBE+ Premium' },
             { id: 'discovery' as const, label: 'Discovery & Recs' },
+            { id: 'storage' as const, label: 'Media & Storage' },
             { id: 'moderation' as const, label: 'Content & Reports' },
             { id: 'logs' as const, label: 'Audit Logs' },
           ].map((t) => (
@@ -4117,10 +4162,11 @@ export function AdminDashboardView({
                   {adminUsers.map((u) => {
                     const isAgeVerified = u.ageVerified !== false;
                     const kycStatus = u.kycStatus || 'unverified';
-                    const isOfficial = Boolean(
-                      u.isOfficialAccount || isOfficialVybeAccount({ uid: u.uid })
-                    );
-                    const isVerifiedBadge = Boolean(u.verified || isOfficial);
+                    const isOfficial = isOfficialVybeAccount({
+                      uid: u.uid,
+                      handle: u.handle,
+                    });
+                    const isVerifiedBadge = isOfficial;
                     return (
                       <div
                         key={u.uid}
@@ -4178,43 +4224,6 @@ export function AdminDashboardView({
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {!isOfficial && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const token = await getAuthToken?.();
-                                if (!token) return;
-                                const nextVerified = !isVerifiedBadge;
-                                const res = await fetch(
-                                  `/api/admin/users/${encodeURIComponent(u.uid)}/verified`,
-                                  {
-                                    method: 'PATCH',
-                                    headers: {
-                                      'Content-Type': 'application/json',
-                                      Authorization: `Bearer ${token}`,
-                                    },
-                                    body: JSON.stringify({ verified: nextVerified }),
-                                  }
-                                );
-                                if (res.ok) {
-                                  setAdminUsers((prev) =>
-                                    prev.map((x) =>
-                                      x.uid === u.uid ? { ...x, verified: nextVerified } : x
-                                    )
-                                  );
-                                  await adminSetUserVerifiedInFirestore(u.uid, nextVerified);
-                                }
-                              }}
-                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer inline-flex items-center gap-1 transition ${
-                                isVerifiedBadge
-                                  ? 'bg-zinc-700/70 text-zinc-200 hover:bg-red-500/20 hover:text-red-300'
-                                  : 'bg-[#1D9BF0]/20 text-[#60C0FF] hover:bg-[#1D9BF0]/30'
-                              }`}
-                            >
-                              <VerifiedBadge size="xs" />
-                              <span>{isVerifiedBadge ? 'Revoke Badge' : 'Verify Account'}</span>
-                            </button>
-                          )}
                           {(kycStatus === 'pending' || kycStatus === 'unverified') && (
                             <button
                               type="button"
@@ -5585,6 +5594,235 @@ export function AdminDashboardView({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* TAB: MEDIA & STORAGE QUOTA, PROVIDERS, ORPHAN CLEANUP */}
+        {tab === 'storage' && (
+          <div className="space-y-5">
+            <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-vybeCyan" />
+                  <span>Media &amp; Cloud Storage Analytics</span>
+                </h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Real-time storage usage, Firebase/server provider split, Byte-Range egress, upload failures &amp; orphan cleanup.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={storageLoading || !getAuthToken}
+                  onClick={async () => {
+                    if (!getAuthToken) return;
+                    setStorageLoading(true);
+                    try {
+                      const token = await getAuthToken();
+                      if (!token) return;
+                      const res = await fetch('/api/admin/storage/summary', {
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      if (res.ok) {
+                        const d = (await res.json()) as { summary?: typeof storageSummary };
+                        if (d.summary) setStorageSummary(d.summary);
+                      }
+                    } finally {
+                      setStorageLoading(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-bold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={storageCleanupBusy || !getAuthToken}
+                  onClick={async () => {
+                    if (!getAuthToken) return;
+                    setStorageCleanupBusy(true);
+                    setStorageNotice(null);
+                    try {
+                      const token = await getAuthToken();
+                      if (!token) return;
+                      const res = await fetch('/api/admin/storage/cleanup-orphans', {
+                        method: 'POST',
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      const d = (await res.json()) as {
+                        cleanedCount?: number;
+                        reclaimedBytes?: number;
+                        summary?: typeof storageSummary;
+                        error?: string;
+                      };
+                      if (res.ok) {
+                        if (d.summary) setStorageSummary(d.summary);
+                        const mb = ((d.reclaimedBytes ?? 0) / (1024 * 1024)).toFixed(2);
+                        setStorageNotice(
+                          `Cleaned ${d.cleanedCount ?? 0} orphaned file(s) and reclaimed ${mb} MB.`
+                        );
+                      } else {
+                        setStorageNotice(d.error || 'Cleanup failed.');
+                      }
+                    } finally {
+                      setStorageCleanupBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-xs font-bold text-rose-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{storageCleanupBusy ? 'Cleaning...' : 'Clean Orphaned Files'}</span>
+                </button>
+              </div>
+            </div>
+
+            {storageNotice && (
+              <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-xl px-4 py-2.5 text-xs text-emerald-200 font-semibold">
+                {storageNotice}
+              </div>
+            )}
+
+            {storageLoading && !storageSummary ? (
+              <div className="bg-card border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                Loading media storage metrics...
+              </div>
+            ) : !storageSummary ? (
+              <div className="bg-card border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                No storage telemetry recorded yet.
+              </div>
+            ) : (
+              <>
+                {storageSummary.quotaAlertActive && (
+                  <div className="bg-amber-500/15 border border-amber-500/40 rounded-2xl p-4 flex items-center gap-3 text-xs text-amber-200">
+                    <AlertTriangle className="w-5 h-5 text-amber-300 shrink-0" />
+                    <span>
+                      <strong>Storage Quota Alert ({storageSummary.usagePercent}% used):</strong>{' '}
+                      Storage consumption reached the {storageSummary.alertThresholdPercent}% alert threshold. Clean orphaned assets or expand Firebase Storage budget.
+                    </span>
+                  </div>
+                )}
+
+                {/* Storage Quota Bar */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-white flex items-center gap-2">
+                      <Database className="w-4 h-4 text-vybeCyan" />
+                      <span>Active Storage Budget Usage</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-zinc-300">
+                      {(storageSummary.totalBytesUsed / (1024 * 1024)).toFixed(2)} MB /{' '}
+                      {(storageSummary.storageBudgetBytes / (1024 * 1024 * 1024)).toFixed(1)} GB (
+                      {storageSummary.usagePercent}%)
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        storageSummary.quotaAlertActive ? 'bg-amber-400' : 'bg-vybeCyan'
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, storageSummary.usagePercent))}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* KPI Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {[
+                    { label: 'Total Files', val: storageSummary.totalFilesCount.toLocaleString() },
+                    {
+                      label: 'Bandwidth Served',
+                      val: `${(storageSummary.bandwidthBytesServed / (1024 * 1024)).toFixed(2)} MB`,
+                    },
+                    {
+                      label: 'Orphaned Files',
+                      val: `${storageSummary.orphanCount} (${(storageSummary.orphanBytes / (1024 * 1024)).toFixed(2)} MB)`,
+                    },
+                    { label: 'Failed Uploads', val: storageSummary.failedUploadsCount.toLocaleString() },
+                    {
+                      label: 'Est. Storage Cost',
+                      val: `$${storageSummary.estimatedMonthlyStorageCostUsd.toFixed(4)}/mo`,
+                    },
+                    {
+                      label: 'Est. Egress Cost',
+                      val: `$${storageSummary.estimatedMonthlyBandwidthCostUsd.toFixed(4)}/mo`,
+                    },
+                  ].map((k) => (
+                    <div key={k.label} className="bg-card border border-white/10 rounded-2xl p-3.5">
+                      <div className="text-[11px] text-zinc-400">{k.label}</div>
+                      <div className="font-display font-extrabold text-sm text-white font-mono tabular-nums mt-1">
+                        {k.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Breakdowns */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white">
+                      Storage by Media Category
+                    </h3>
+                    {storageSummary.breakdownByCategory.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No categorized media files yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {storageSummary.breakdownByCategory.map((c) => (
+                          <div key={c.category} className="py-2 flex items-center justify-between text-xs">
+                            <span className="font-semibold text-white capitalize">
+                              {c.category.replace('_', ' / ')}
+                            </span>
+                            <span className="font-mono tabular-nums text-zinc-300">
+                              {c.count} files · {(c.bytes / (1024 * 1024)).toFixed(2)} MB
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white">
+                      Storage by Provider
+                    </h3>
+                    {storageSummary.breakdownByProvider.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No provider telemetry yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {storageSummary.breakdownByProvider.map((p) => (
+                          <div key={p.provider} className="py-2 flex items-center justify-between text-xs">
+                            <span className="font-semibold text-vybeCyan">{p.provider}</span>
+                            <span className="font-mono tabular-nums text-zinc-300">
+                              {p.count} files · {(p.bytes / (1024 * 1024)).toFixed(2)} MB
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 7-day Upload Activity */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <h3 className="font-display font-bold text-sm text-white">
+                    Daily Upload Activity (Last 7 Days)
+                  </h3>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+                    {storageSummary.dailyUploadActivity.map((d) => (
+                      <div key={d.date} className="bg-white/5 border border-white/10 rounded-xl p-2.5 text-xs">
+                        <div className="font-mono text-[10px] text-zinc-400">{d.date.slice(5)}</div>
+                        <div className="font-bold text-white mt-0.5 font-mono">
+                          {d.uploads} up{d.failed > 0 ? ` · ${d.failed} fail` : ''}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 font-mono">
+                          {(d.bytes / (1024 * 1024)).toFixed(2)} MB
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

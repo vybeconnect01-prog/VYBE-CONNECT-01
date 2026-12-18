@@ -530,11 +530,8 @@ export function RecommendationsView({
           <div className="min-w-0">
             <div className="text-xs font-bold text-white group-hover:text-vybeCyan truncate flex items-center gap-1 transition">
               <span className="truncate">{creator.name}</span>
-              {creator.verified && (
-                <VerifiedBadge
-                  size="xs"
-                  isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
-                />
+              {isOfficialVybeAccount({ uid: creator.uid, handle: creator.handle }) && (
+                <VerifiedBadge size="xs" isOfficial />
               )}
             </div>
             <div className="text-[11px] text-zinc-400 truncate">

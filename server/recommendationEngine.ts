@@ -1090,16 +1090,26 @@ export function rankForYouFeed(params: {
       continue;
     }
 
+    let recencyBoost = 0;
+    if (v.publishedAt) {
+      const publishedMs = new Date(v.publishedAt).getTime();
+      if (Number.isFinite(publishedMs)) {
+        const ageHours = Math.max(0, (Date.now() - publishedMs) / 3_600_000);
+        // Newly uploaded content (last ~48h) floats to the top of For You immediately
+        recencyBoost = Math.max(0, Math.round((42 / (1 + ageHours / 8)) * 100) / 100);
+      }
+    }
+
     if (!discoveryEnabled) {
       // Respect user turning off personalized discovery: rank neutrally by recency + organic engagement
       const likes = Math.min(100, Math.log10(Math.max(1, Number(v.likes ?? 1))) * 22);
       const shares = Math.min(100, Math.log10(Math.max(1, Number(v.shares ?? 1))) * 26);
-      const score = Math.round((likes * 0.5 + shares * 0.5) * 100) / 100;
+      const score = Math.round((likes * 0.5 + shares * 0.5 + recencyBoost) * 100) / 100;
       scored.push({
         id: v.id,
         score,
         interestMatch: false,
-        reason: 'Popular on VYBE CONNECT',
+        reason: recencyBoost >= 15 ? 'Fresh on VYBE CONNECT' : 'Popular on VYBE CONNECT',
         creatorHandle: v.handle || '@creator',
       });
       continue;
@@ -1164,6 +1174,7 @@ export function rankForYouFeed(params: {
       comments * 0.12 +
       saves * 0.08 +
       reposts * 0.06 +
+      recencyBoost +
       affinityBoost +
       catAffBoost +
       creatorAffBoost +
@@ -1176,7 +1187,9 @@ export function rankForYouFeed(params: {
       alreadyWatchedCooldown;
 
     let reason = 'Trending on VYBE CONNECT';
-    if (searchMatch) {
+    if (recencyBoost >= 22) {
+      reason = 'New upload on VYBE CONNECT';
+    } else if (searchMatch) {
       reason = 'Based on your recent searches';
     } else if (musicBoost >= 10) {
       reason = 'Matches your music taste';

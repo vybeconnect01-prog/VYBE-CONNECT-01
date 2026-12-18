@@ -20,6 +20,11 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { requestPrivateMediaStreamUrl } from '../lib/mediaUpload';
+import {
+  claimAudioFocus,
+  getPersistedVolume,
+  releaseAudioFocus,
+} from '../lib/mediaPlaybackManager';
 import { VIBE_THEMES } from '../data/seedData';
 import {
   AppSection,
@@ -33,6 +38,7 @@ import { LiveStreamView } from './LiveStreamView';
 import { MotionCanvas } from './MotionCanvas';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface HeartBurst {
@@ -111,6 +117,10 @@ interface FeedViewProps {
   getAuthToken?: () => Promise<string | null>;
   onOpenPremium?: () => void;
   onNavigateSection?: (section: AppSection) => void;
+  newVybesCount?: number;
+  onRefreshNewVybes?: () => void;
+  savedScrollTop?: number;
+  onScrollPositionChange?: (scrollTop: number) => void;
 }
 
 interface ManagedFeedVideoProps {
@@ -314,9 +324,16 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+    const focusId = `feed-video-${postId}`;
     if (isActive && !isPaused && resolvedSrc && !videoError) {
       pauseAllOtherFeedVideos(el);
-      const clampedVol = Math.max(0, Math.min(1, Number.isFinite(videoVolume) ? videoVolume : 1));
+      claimAudioFocus(focusId, () => {
+        if (!el.paused) {
+          el.pause();
+        }
+      });
+      const baseVol = Number.isFinite(videoVolume) ? videoVolume : getPersistedVolume();
+      const clampedVol = Math.max(0, Math.min(1, baseVol));
       const shouldMute = !soundEnabled || clampedVol === 0;
       el.muted = shouldMute;
       el.volume = shouldMute ? 0 : clampedVol;
@@ -335,12 +352,16 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
         });
       }
     } else {
+      releaseAudioFocus(focusId);
       setIsBuffering(false);
       if (!el.paused) {
         el.pause();
       }
     }
-  }, [isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError]);
+    return () => {
+      releaseAudioFocus(focusId);
+    };
+  }, [postId, isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError]);
 
   // Pause playback immediately if browser tab or mobile app moves to the background
   useEffect(() => {
@@ -710,7 +731,11 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       )}
 
       {/* Compact Right Vertical Action Rail */}
-      <div className="absolute right-2.5 bottom-[max(14px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-1.5">
+      <div
+        onTouchStart={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="absolute right-2.5 bottom-[max(14px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-1.5"
+      >
         {/* Creator Avatar + Follow Badge */}
         <div className="relative mb-1">
           <button
@@ -725,21 +750,14 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             title={`View ${post.handle} profile`}
             className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
           >
-            <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center font-display font-extrabold text-[11px] text-white">
-              {showCreatorAvatar ? (
-                <img
-                  src={resolvedCreatorAvatarUrl}
-                  alt={post.authorName || post.handle}
-                  referrerPolicy="no-referrer"
-                  loading="lazy"
-                  decoding="async"
-                  onError={() => onAvatarError(post.id)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                post.avatarInitials
-              )}
-            </div>
+            <UserAvatar
+              uid={post.authorUid}
+              handle={post.handle}
+              name={post.authorName}
+              src={showCreatorAvatar ? resolvedCreatorAvatarUrl : undefined}
+              sizeClass="w-full h-full"
+              imgClassName="font-display font-extrabold text-[11px]"
+            />
           </button>
           {!post.isMine && (
             <button
@@ -891,11 +909,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           >
             {post.handle}
           </button>
-          {post.verified && (
-            <VerifiedBadge
-              size="sm"
-              isOfficial={isOfficialVybeAccount({ uid: post.authorUid })}
-            />
+          {isOfficialVybeAccount({ uid: post.authorUid, handle: post.handle }) && (
+            <VerifiedBadge size="sm" isOfficial />
           )}
           {post.isMine && showOwnPremiumBadge && (
             <VybePremiumBadge active showBadge size="xs" />
@@ -1019,6 +1034,10 @@ export function FeedView({
   premiumState = null,
   getAuthToken,
   onNavigateSection,
+  newVybesCount = 0,
+  onRefreshNewVybes,
+  savedScrollTop = 0,
+  onScrollPositionChange,
 }: FeedViewProps) {
   const showOwnPremiumBadge = Boolean(
     premiumState?.entitlements?.isActive && premiumState?.preferences?.showBadge !== false
@@ -1028,6 +1047,7 @@ export function FeedView({
   const viewedPostsRef = useRef<Set<string>>(new Set());
   const lastObservedPostIdRef = useRef<string | null>(null);
   const tapTimerRef = useRef<number | null>(null);
+  const restoredScrollRef = useRef(false);
 
   const [bursts, setBursts] = useState<Record<string, HeartBurst[]>>({});
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
@@ -1122,7 +1142,19 @@ export function FeedView({
     return idx === -1 ? 0 : idx;
   }, [visiblePosts, activePostId]);
 
-  // Reset scroll cleanly to the first post when switching feed modes or when active post leaves view
+  // Restore exact scroll offset once when remounting FeedView
+  useEffect(() => {
+    if (restoredScrollRef.current || feedMode === 'live') return;
+    const container = containerRef.current;
+    if (!container) return;
+    if (savedScrollTop > 0) {
+      container.scrollTo({ top: savedScrollTop, behavior: 'auto' });
+      lastObservedPostIdRef.current = activePostId;
+    }
+    restoredScrollRef.current = true;
+  }, [feedMode, savedScrollTop, activePostId]);
+
+  // Reset scroll cleanly ONLY when switching feed modes or when active post leaves view
   useEffect(() => {
     const modeChanged = prevFeedModeRef.current !== feedMode;
     prevFeedModeRef.current = feedMode;
@@ -1157,6 +1189,13 @@ export function FeedView({
   useEffect(() => {
     if (feedMode === 'live' || !activePostId) return;
     if (lastObservedPostIdRef.current === activePostId) return;
+    if (restoredScrollRef.current && savedScrollTop > 0) {
+      const container = containerRef.current;
+      if (container && Math.abs(container.scrollTop - savedScrollTop) < 8) {
+        lastObservedPostIdRef.current = activePostId;
+        return;
+      }
+    }
     const container = containerRef.current;
     if (!container) return;
     const target = container.querySelector<HTMLElement>(
@@ -1165,7 +1204,7 @@ export function FeedView({
     if (target) {
       target.scrollIntoView({ behavior: 'auto' });
     }
-  }, [activePostId, feedMode]);
+  }, [activePostId, feedMode, savedScrollTop]);
 
   useEffect(() => {
     if (feedMode === 'live') return;
@@ -1400,6 +1439,22 @@ export function FeedView({
 
       {/* Main Full-Screen Stage Area */}
       <div className="relative w-full h-full overflow-hidden">
+        {feedMode !== 'live' && newVybesCount > 0 && onRefreshNewVybes && (
+          <div className="absolute top-[max(76px,calc(env(safe-area-inset-top)+72px))] left-1/2 -translate-x-1/2 z-30">
+            <button
+              type="button"
+              onClick={() => {
+                onRefreshNewVybes();
+                containerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="px-4 py-1.5 rounded-full bg-vybeCyan text-obsidian font-display font-extrabold text-[11px] shadow-[0_6px_22px_rgba(0,240,255,0.45)] inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 active:scale-95 transition"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>{newVybesCount} New Vybe{newVybesCount === 1 ? '' : 's'} available</span>
+            </button>
+          </div>
+        )}
+
         {/* Desktop Up/Down Quick Stepper */}
         {feedMode !== 'live' && visiblePosts.length > 1 && (
           <div className="hidden lg:flex flex-col gap-2 absolute left-3 top-1/2 -translate-y-1/2 z-30">
@@ -1450,7 +1505,13 @@ export function FeedView({
             onReportStream={() => onReportTarget('stream', liveHostHandle)}
           />
         ) : (
-          <div ref={containerRef} className="feed-snap-container no-scrollbar">
+          <div
+            ref={containerRef}
+            onScroll={(e) => {
+              onScrollPositionChange?.(e.currentTarget.scrollTop);
+            }}
+            className="feed-snap-container no-scrollbar"
+          >
             {visiblePosts.length === 0 ? (
               <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
                 <div className="text-4xl mb-3" aria-hidden="true">

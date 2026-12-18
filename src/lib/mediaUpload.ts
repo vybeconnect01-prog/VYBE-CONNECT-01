@@ -3,7 +3,9 @@ import { storage } from './firebase';
 
 export const MAX_CHAT_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
-const FIREBASE_STORAGE_ENABLED = import.meta.env.VITE_FIREBASE_STORAGE_ENABLED === 'true';
+const FIREBASE_STORAGE_ENABLED =
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_FIREBASE_STORAGE_ENABLED) !== 'false';
+const FIREBASE_STALL_TIMEOUT_MS = 45_000;
 
 export type MediaUploadStage =
   | 'idle'
@@ -13,6 +15,17 @@ export type MediaUploadStage =
   | 'verifying'
   | 'ready'
   | 'error';
+
+export type MediaUploadFolder =
+  | 'videos'
+  | 'images'
+  | 'avatars'
+  | 'covers'
+  | 'thumbnails'
+  | 'audio'
+  | 'artwork'
+  | 'models3d'
+  | 'documents';
 
 const BLOCKED_ATTACHMENT_EXTS = new Set([
   '.html',
@@ -32,7 +45,20 @@ const BLOCKED_ATTACHMENT_EXTS = new Set([
 ]);
 
 const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif']);
-const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.3gp', '.3g2', '.mkv', '.ogv', '.avi', '.ts', '.mpeg', '.mpg']);
+const ALLOWED_VIDEO_EXTS = new Set([
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.m4v',
+  '.3gp',
+  '.3g2',
+  '.mkv',
+  '.ogv',
+  '.avi',
+  '.ts',
+  '.mpeg',
+  '.mpg',
+]);
 const ALLOWED_AUDIO_EXTS = new Set([
   '.webm',
   '.weba',
@@ -106,6 +132,13 @@ export function getFileExtension(fileName?: string): string {
   return idx >= 0 ? clean.slice(idx) : '';
 }
 
+export function isAudioFileNameOrMime(mimeType?: string, fileName?: string): boolean {
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime.startsWith('audio/')) return true;
+  const ext = getFileExtension(fileName);
+  return ALLOWED_AUDIO_EXTS.has(ext) && ext !== '.mp4' && ext !== '.webm';
+}
+
 export function classifyStudioMedia(
   file: File | Blob,
   fileName?: string
@@ -126,13 +159,19 @@ export function classifyStudioMedia(
   if (rawMime.startsWith('video/') || ALLOWED_VIDEO_EXTS.has(ext)) {
     return {
       kind: 'video',
-      mimeType: rawMime && rawMime !== 'application/octet-stream' ? rawMime : EXT_FALLBACK_MIMES[ext] || 'video/mp4',
+      mimeType:
+        rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : EXT_FALLBACK_MIMES[ext] || 'video/mp4',
     };
   }
   if ((rawMime.startsWith('image/') && rawMime !== 'image/svg+xml') || ALLOWED_IMAGE_EXTS.has(ext)) {
     return {
       kind: 'photo',
-      mimeType: rawMime && rawMime !== 'application/octet-stream' ? rawMime : EXT_FALLBACK_MIMES[ext] || 'image/jpeg',
+      mimeType:
+        rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : EXT_FALLBACK_MIMES[ext] || 'image/jpeg',
     };
   }
   return {
@@ -207,7 +246,8 @@ export function classifyChatAttachment(
   return {
     valid: false,
     kind: 'file',
-    error: 'Unsupported file format. Supported: JPG, PNG, WebP, MP4, WebM, MOV, MP3/M4A/OGG, PDF, Office docs, TXT, CSV, ZIP.',
+    error:
+      'Unsupported file format. Supported: JPG, PNG, WebP, MP4, WebM, MOV, MP3/M4A/OGG, PDF, Office docs, TXT, CSV, ZIP.',
   };
 }
 
@@ -240,6 +280,83 @@ export interface MediaUploadResult {
   mimeType?: string;
   fileSize?: number;
   storageBacked: boolean;
+}
+
+export async function computeSha256Hex(file: Blob): Promise<string | undefined> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return undefined;
+  try {
+    if (file.size > 48 * 1024 * 1024) return undefined;
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const bytes = new Uint8Array(digest);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return undefined;
+  }
+}
+
+export async function compressImageFile(
+  file: File | Blob,
+  options?: {
+    maxWidth?: number;
+    maxHeight?: number;
+    quality?: number;
+    fileName?: string;
+  }
+): Promise<{ file: File | Blob; fileName: string; width?: number; height?: number }> {
+  const originalName =
+    options?.fileName || (file instanceof File ? file.name : 'image.jpg') || 'image.jpg';
+  const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (
+    typeof document === 'undefined' ||
+    rawMime === 'image/gif' ||
+    rawMime === 'image/svg+xml' ||
+    file.size < 90 * 1024
+  ) {
+    return { file, fileName: originalName };
+  }
+
+  const maxWidth = options?.maxWidth ?? 1280;
+  const maxHeight = options?.maxHeight ?? 1920;
+  const quality = options?.quality ?? 0.84;
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image load error'));
+      el.src = objectUrl;
+    });
+    const ratio = Math.min(1, maxWidth / (img.naturalWidth || maxWidth), maxHeight / (img.naturalHeight || maxHeight));
+    const width = Math.max(1, Math.round((img.naturalWidth || 1) * ratio));
+    const height = Math.max(1, Math.round((img.naturalHeight || 1) * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { file, fileName: originalName, width: img.naturalWidth, height: img.naturalHeight };
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const outBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), 'image/jpeg', quality);
+    });
+    if (!outBlob || outBlob.size === 0 || outBlob.size >= file.size * 0.96) {
+      return { file, fileName: originalName, width: img.naturalWidth, height: img.naturalHeight };
+    }
+    const cleanOutName = originalName.replace(/\.[^.]+$/, '') + '.jpg';
+    const compressed =
+      typeof File !== 'undefined'
+        ? new File([outBlob], cleanOutName, { type: 'image/jpeg' })
+        : outBlob;
+    return { file: compressed, fileName: cleanOutName, width, height };
+  } catch {
+    return { file, fileName: originalName };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export async function requestPrivateMediaStreamUrl(
@@ -297,6 +414,9 @@ export async function verifyUploadedVideoUrl(
     targetUrl = signed;
   }
 
+  // External permanent Firebase Storage HTTPS URLs don't always allow browser fetch Range CORS probes unless bucket CORS is set;
+  // verify cleanly via fetch HEAD/Range if same-origin or treat verified downloadURL from Firebase Storage as reachable.
+  const isRemoteHttps = /^https:\/\//i.test(targetUrl);
   try {
     const sep = targetUrl.includes('?') ? '&' : '?';
     const probeUrl = `${targetUrl}${sep}_v=${Date.now()}`;
@@ -312,7 +432,7 @@ export async function verifyUploadedVideoUrl(
       };
     }
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!contentType.startsWith('video/')) {
+    if (contentType && !contentType.startsWith('video/') && !contentType.startsWith('application/octet-stream')) {
       return {
         ok: false,
         error: `Storage returned unexpected content type (${contentType || 'unknown'}) instead of video/mp4.`,
@@ -330,86 +450,116 @@ export async function verifyUploadedVideoUrl(
     return {
       ok: true,
       playableUrl: targetUrl,
-      contentType,
+      contentType: contentType || 'video/mp4',
       sizeBytes: Number.isFinite(sizeBytes) && sizeBytes > 0 ? sizeBytes : buf.byteLength,
       supportsRange: res.status === 206 || acceptRanges.includes('bytes'),
     };
   } catch {
+    if (isRemoteHttps) {
+      // Remote Firebase Storage signed token URL may reject CORS fetch while <video> element streams fine.
+      return { ok: true, playableUrl: targetUrl, contentType: 'video/mp4', supportsRange: true };
+    }
     return { ok: false, error: 'Network error verifying uploaded video playback stream.' };
   }
 }
 
 export async function extractVideoPoster(fileOrUrl: File | Blob): Promise<{
   posterUrl?: string;
+  posterBlob?: Blob;
   durationSec?: number;
+  width?: number;
+  height?: number;
 }> {
   if (typeof document === 'undefined') return {};
   const objectUrl = URL.createObjectURL(fileOrUrl);
   const video = document.createElement('video');
   try {
-    const result = await new Promise<{ posterUrl?: string; durationSec?: number }>(
-      (resolve) => {
-        video.preload = 'metadata';
-        video.muted = true;
-        video.playsInline = true;
-        video.src = objectUrl;
+    const result = await new Promise<{
+      posterUrl?: string;
+      posterBlob?: Blob;
+      durationSec?: number;
+      width?: number;
+      height?: number;
+    }>((resolve) => {
+      video.preload = 'metadata';
+      video.muted = true;
+      video.playsInline = true;
+      video.src = objectUrl;
 
-        const timeout = window.setTimeout(() => {
-          resolve({
-            durationSec: Number.isFinite(video.duration) && video.duration > 0
+      const timeout = window.setTimeout(() => {
+        resolve({
+          durationSec:
+            Number.isFinite(video.duration) && video.duration > 0
               ? Math.round(video.duration)
               : undefined,
+          width: video.videoWidth || undefined,
+          height: video.videoHeight || undefined,
+        });
+      }, 2800);
+
+      const cleanup = () => window.clearTimeout(timeout);
+
+      video.onloadeddata = () => {
+        const seekTarget =
+          video.duration && Number.isFinite(video.duration)
+            ? Math.min(0.4, video.duration * 0.25)
+            : 0.2;
+        try {
+          video.currentTime = seekTarget;
+        } catch {
+          cleanup();
+          resolve({
+            durationSec: Math.round(video.duration || 0),
+            width: video.videoWidth || undefined,
+            height: video.videoHeight || undefined,
           });
-        }, 2000);
+        }
+      };
 
-        const cleanup = () => window.clearTimeout(timeout);
-
-        video.onloadeddata = () => {
-          const seekTarget =
-            video.duration && Number.isFinite(video.duration)
-              ? Math.min(0.4, video.duration * 0.25)
-              : 0.2;
-          try {
-            video.currentTime = seekTarget;
-          } catch {
-            cleanup();
-            resolve({ durationSec: Math.round(video.duration || 0) });
+      video.onseeked = () => {
+        try {
+          const w = Math.min(540, video.videoWidth || 360);
+          const h = Math.round((w * (video.videoHeight || 640)) / (video.videoWidth || 360));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, w, h);
+            const posterUrl = canvas.toDataURL('image/jpeg', 0.8);
+            canvas.toBlob(
+              (posterBlob) => {
+                cleanup();
+                resolve({
+                  posterUrl,
+                  posterBlob: posterBlob || undefined,
+                  durationSec: Number.isFinite(video.duration)
+                    ? Math.round(video.duration)
+                    : undefined,
+                  width: video.videoWidth || undefined,
+                  height: video.videoHeight || undefined,
+                });
+              },
+              'image/jpeg',
+              0.8
+            );
+            return;
           }
-        };
+        } catch {
+          // Canvas tainted or unavailable
+        }
+        cleanup();
+        resolve({
+          width: video.videoWidth || undefined,
+          height: video.videoHeight || undefined,
+        });
+      };
 
-        video.onseeked = () => {
-          try {
-            const w = Math.min(540, video.videoWidth || 360);
-            const h = Math.round((w * (video.videoHeight || 640)) / (video.videoWidth || 360));
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(video, 0, 0, w, h);
-              const posterUrl = canvas.toDataURL('image/jpeg', 0.78);
-              cleanup();
-              resolve({
-                posterUrl,
-                durationSec: Number.isFinite(video.duration)
-                  ? Math.round(video.duration)
-                  : undefined,
-              });
-              return;
-            }
-          } catch {
-            // Canvas tainted or unavailable
-          }
-          cleanup();
-          resolve({});
-        };
-
-        video.onerror = () => {
-          cleanup();
-          resolve({});
-        };
-      }
-    );
+      video.onerror = () => {
+        cleanup();
+        resolve({});
+      };
+    });
     return result;
   } finally {
     try {
@@ -453,6 +603,75 @@ export async function compressImageToDataUrl(
     reader.onerror = () => reject(new Error('File read error'));
     reader.readAsDataURL(file);
   });
+}
+
+async function uploadFileResumableToFirebase(params: {
+  file: File | Blob;
+  objectPath: string;
+  contentType: string;
+  onProgress?: (pct: number) => void;
+  progressBase?: number;
+  progressSpan?: number;
+}): Promise<{ url: string; storagePath: string }> {
+  const {
+    file,
+    objectPath,
+    contentType,
+    onProgress,
+    progressBase = 16,
+    progressSpan = 72,
+  } = params;
+
+  const storageRef = ref(storage, objectPath);
+  const url = await new Promise<string>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType,
+      cacheControl: 'public, max-age=31536000',
+    });
+
+    let lastBytes = -1;
+    let stallTimer: number | null = null;
+    const resetStallTimer = () => {
+      if (stallTimer !== null) window.clearTimeout(stallTimer);
+      stallTimer = window.setTimeout(() => {
+        try {
+          task.cancel();
+        } catch {
+          // ignore cancel race
+        }
+        reject(new Error('Cloud upload stalled due to network inactivity. Please retry.'));
+      }, FIREBASE_STALL_TIMEOUT_MS);
+    };
+    resetStallTimer();
+
+    task.on(
+      'state_changed',
+      (snap) => {
+        if (snap.bytesTransferred !== lastBytes) {
+          lastBytes = snap.bytesTransferred;
+          resetStallTimer();
+        }
+        const ratio = snap.totalBytes > 0 ? snap.bytesTransferred / snap.totalBytes : 0.4;
+        const pct = Math.round(progressBase + ratio * progressSpan);
+        onProgress?.(Math.min(progressBase + progressSpan, pct));
+      },
+      (err) => {
+        if (stallTimer !== null) window.clearTimeout(stallTimer);
+        reject(err);
+      },
+      async () => {
+        if (stallTimer !== null) window.clearTimeout(stallTimer);
+        try {
+          const dl = await getDownloadURL(task.snapshot.ref);
+          resolve(dl);
+        } catch (e) {
+          reject(e);
+        }
+      }
+    );
+  });
+
+  return { url, storagePath: objectPath };
 }
 
 async function uploadToServerMediaEndpoint(params: {
@@ -622,9 +841,18 @@ async function uploadToServerMediaEndpoint(params: {
         resolve({ ok: false, error: serverError, status: xhr.status });
       };
 
-      xhr.onerror = () => resolve({ ok: false, error: 'Network error while uploading file. Please check your connection and retry.' });
-      xhr.onabort = () => resolve({ ok: false, error: 'Upload was interrupted before completing. Please retry.' });
-      xhr.ontimeout = () => resolve({ ok: false, error: 'Upload or video conversion timed out. Try a shorter clip or retry.' });
+      xhr.onerror = () =>
+        resolve({
+          ok: false,
+          error: 'Network error while uploading file. Please check your connection and retry.',
+        });
+      xhr.onabort = () =>
+        resolve({ ok: false, error: 'Upload was interrupted before completing. Please retry.' });
+      xhr.ontimeout = () =>
+        resolve({
+          ok: false,
+          error: 'Upload or video conversion timed out. Try a shorter clip or retry.',
+        });
       xhr.timeout = isVideo ? 180_000 : 60_000;
       xhr.send(file);
     } catch {
@@ -633,9 +861,44 @@ async function uploadToServerMediaEndpoint(params: {
   });
 }
 
+async function registerCloudAssetOnServer(
+  token: string,
+  payload: {
+    url: string;
+    storagePath: string;
+    posterUrl?: string;
+    posterStoragePath?: string;
+    kind: 'video' | 'image' | 'audio' | 'file';
+    visibility: 'public' | 'private';
+    category: string;
+    originalName: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256?: string;
+    durationSec?: number;
+    width?: number;
+    height?: number;
+  }
+): Promise<{ mediaId?: string } | null> {
+  try {
+    const res = await fetch('/api/media/register-cloud', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as { mediaId?: string };
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadMediaWithFallback(params: {
   file: File | Blob;
-  folder: 'videos' | 'images' | 'audio' | 'artwork' | 'models3d' | 'documents';
+  folder: MediaUploadFolder;
   uid: string | null;
   fileName?: string;
   authToken?: string | null;
@@ -647,6 +910,7 @@ export async function uploadMediaWithFallback(params: {
   threadId?: string;
   recipientHandle?: string;
   e2eeEncrypted?: boolean;
+  compressImage?: boolean;
   onProgress?: (pct: number) => void;
   onStage?: (stage: MediaUploadStage) => void;
 }): Promise<MediaUploadResult> {
@@ -664,33 +928,46 @@ export async function uploadMediaWithFallback(params: {
     threadId,
     recipientHandle,
     e2eeEncrypted,
+    compressImage = true,
     onProgress,
     onStage,
   } = params;
 
-  const ext = getFileExtension(fileName || (file instanceof File ? file.name : ''));
+  let workingFile: File | Blob = file;
+  let workingName = fileName || (file instanceof File ? file.name : '') || `vybe_${Date.now()}`;
+  const ext = getFileExtension(workingName);
   const isDocument = folder === 'documents';
   const isModel3d =
-    folder === 'models3d' ||
-    Boolean(fileName && /\.(glb|gltf)$/i.test(fileName));
+    folder === 'models3d' || Boolean(workingName && /\.(glb|gltf)$/i.test(workingName));
+  const isAudio =
+    folder === 'audio' || (!isModel3d && !isDocument && isAudioFileNameOrMime(file.type, workingName));
   const isVideo =
     !isModel3d &&
     !isDocument &&
+    !isAudio &&
     !e2eeEncrypted &&
     (file.type.startsWith('video/') || ALLOWED_VIDEO_EXTS.has(ext) || folder === 'videos');
   const isImage =
     !isModel3d &&
     !isDocument &&
+    !isAudio &&
+    !isVideo &&
     !e2eeEncrypted &&
-    (file.type.startsWith('image/') || ALLOWED_IMAGE_EXTS.has(ext) || folder === 'images' || folder === 'artwork');
+    (file.type.startsWith('image/') ||
+      ALLOWED_IMAGE_EXTS.has(ext) ||
+      folder === 'images' ||
+      folder === 'avatars' ||
+      folder === 'covers' ||
+      folder === 'thumbnails' ||
+      folder === 'artwork');
 
-  if (file.size <= 0) {
+  if (workingFile.size <= 0) {
     onStage?.('error');
     throw new Error('Selected file is empty (0 bytes).');
   }
 
   const maxAllowedBytes = isVideo ? MAX_VIDEO_UPLOAD_BYTES : MAX_CHAT_ATTACHMENT_BYTES;
-  if (file.size > maxAllowedBytes) {
+  if (workingFile.size > maxAllowedBytes) {
     onStage?.('error');
     const limitMb = Math.round(maxAllowedBytes / (1024 * 1024));
     throw new Error(
@@ -701,195 +978,255 @@ export async function uploadMediaWithFallback(params: {
   }
 
   onStage?.('preparing');
-  onProgress?.(8);
+  onProgress?.(6);
+
+  let compressedWidth: number | undefined;
+  let compressedHeight: number | undefined;
+  if (isImage && compressImage) {
+    const maxW = folder === 'avatars' ? 512 : folder === 'covers' ? 1440 : 1280;
+    const maxH = folder === 'avatars' ? 512 : folder === 'covers' ? 720 : 1920;
+    const quality = folder === 'avatars' || folder === 'thumbnails' ? 0.82 : 0.85;
+    const compressed = await compressImageFile(workingFile, {
+      maxWidth: maxW,
+      maxHeight: maxH,
+      quality,
+      fileName: workingName,
+    });
+    workingFile = compressed.file;
+    workingName = compressed.fileName;
+    compressedWidth = compressed.width;
+    compressedHeight = compressed.height;
+    onProgress?.(12);
+  }
 
   let clientPosterUrl: string | undefined;
+  let clientPosterBlob: Blob | undefined;
   let clientDurationSec: number | undefined;
+  let clientWidth: number | undefined = compressedWidth;
+  let clientHeight: number | undefined = compressedHeight;
 
   if (isVideo) {
-    const meta = await extractVideoPoster(file);
+    const meta = await extractVideoPoster(workingFile);
     clientPosterUrl = meta.posterUrl;
+    clientPosterBlob = meta.posterBlob;
     clientDurationSec = meta.durationSec;
+    clientWidth = meta.width;
+    clientHeight = meta.height;
     onProgress?.(14);
   }
+
+  const sha256 = await computeSha256Hex(workingFile);
+  const resolvedMime =
+    (workingFile.type && workingFile.type !== 'application/octet-stream'
+      ? workingFile.type
+      : '') ||
+    EXT_FALLBACK_MIMES[getFileExtension(workingName)] ||
+    (isVideo ? 'video/mp4' : isImage ? 'image/jpeg' : isAudio ? 'audio/mpeg' : 'application/octet-stream');
 
   const resolvedToken =
     authToken || (getAuthToken ? await getAuthToken().catch(() => null) : null);
 
-  const mustUseServer =
-    requirePersistent || preferServerUpload || visibility === 'private' || isVideo || !FIREBASE_STORAGE_ENABLED;
+  // 1) Primary enterprise durable storage: Firebase Storage Resumable Upload for public cloud media
+  const useCloudPrimary =
+    Boolean(uid) &&
+    FIREBASE_STORAGE_ENABLED &&
+    !preferServerUpload &&
+    visibility !== 'private' &&
+    !e2eeEncrypted;
 
-  if (mustUseServer) {
-    if (!resolvedToken) {
-      if (requirePersistent || visibility === 'private') {
-        onStage?.('error');
-        throw new Error('Please sign in so your media can be uploaded to persistent storage.');
-      }
-    } else {
-      const serverResult = await uploadToServerMediaEndpoint({
-        file,
-        fileName,
-        token: resolvedToken,
-        visibility,
-        threadId,
-        recipientHandle,
-        e2eeEncrypted,
-        isVideo,
-        onProgress,
-        onStage,
-      });
+  if (useCloudPrimary && uid) {
+    const cleanName = (workingName || `vybe_${Date.now()}`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 72);
+    const hashPrefix = sha256 ? `${sha256.slice(0, 10)}_` : '';
+    const objectPath = `vybe-uploads/${folder}/${uid}/${Date.now()}_${hashPrefix}${cleanName}`;
 
-      if (serverResult.ok && serverResult.url && serverResult.storageBacked) {
-        let verifiedPlayableUrl = serverResult.verifiedPlaybackUrl || serverResult.url;
-        if (isVideo) {
-          if (serverResult.videoStatus !== 'ready') {
-            onStage?.('error');
-            throw new Error('Server video processing did not finish cleanly. Please retry.');
+    onStage?.('uploading');
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const mainUploaded = await uploadFileResumableToFirebase({
+          file: workingFile,
+          objectPath,
+          contentType: resolvedMime,
+          onProgress,
+          progressBase: 16,
+          progressSpan: isVideo ? 72 : 80,
+        });
+
+        let permanentPosterUrl = clientPosterUrl;
+        let posterStoragePath: string | undefined;
+        if (isVideo && clientPosterBlob) {
+          try {
+            const thumbPath = `vybe-uploads/thumbnails/${uid}/${Date.now()}_${hashPrefix}poster.jpg`;
+            const uploadedThumb = await uploadFileResumableToFirebase({
+              file: clientPosterBlob,
+              objectPath: thumbPath,
+              contentType: 'image/jpeg',
+            });
+            permanentPosterUrl = uploadedThumb.url;
+            posterStoragePath = uploadedThumb.storagePath;
+          } catch {
+            // Non-fatal; keep client preview poster fallback if thumbnail upload skipped
           }
-          onStage?.('verifying');
-          onProgress?.(95);
-          const check = await verifyUploadedVideoUrl(serverResult.url, {
-            isPrivate: visibility === 'private',
-            verifiedPlaybackUrl: serverResult.verifiedPlaybackUrl,
-            getAuthToken: getAuthToken || (async () => resolvedToken),
+        }
+
+        let mediaId: string | undefined;
+        if (resolvedToken) {
+          const registered = await registerCloudAssetOnServer(resolvedToken, {
+            url: mainUploaded.url,
+            storagePath: mainUploaded.storagePath,
+            posterUrl: permanentPosterUrl && permanentPosterUrl.startsWith('https://') ? permanentPosterUrl : undefined,
+            posterStoragePath,
+            kind: isVideo ? 'video' : isImage ? 'image' : isAudio ? 'audio' : 'file',
+            visibility: 'public',
+            category: folder,
+            originalName: workingName,
+            mimeType: resolvedMime,
+            sizeBytes: workingFile.size,
+            sha256,
+            durationSec: clientDurationSec,
+            width: clientWidth,
+            height: clientHeight,
           });
-          if (!check.ok) {
-            onStage?.('error');
-            throw new Error(check.error || 'Uploaded video failed playback verification.');
-          }
-          verifiedPlayableUrl = check.playableUrl || verifiedPlayableUrl;
+          mediaId = registered?.mediaId;
         }
 
         onProgress?.(100);
         onStage?.('ready');
         return {
-          url: serverResult.url,
-          verifiedPlaybackUrl: verifiedPlayableUrl,
-          mediaId: serverResult.mediaId,
-          storagePath: serverResult.storagePath,
-          originalStoragePath: serverResult.originalStoragePath,
-          // Prefer permanent server-extracted JPEG thumbnail URL over inline base64 canvas snapshot
-          posterUrl: serverResult.posterUrl || clientPosterUrl,
-          durationSec: serverResult.durationSec ?? clientDurationSec,
-          width: serverResult.width,
-          height: serverResult.height,
-          videoCodec: serverResult.videoCodec,
-          audioCodec: serverResult.audioCodec,
-          transcoded: serverResult.transcoded,
-          deduplicated: serverResult.deduplicated,
-          videoStatus: serverResult.videoStatus ?? 'ready',
-          sha256: serverResult.sha256,
-          storageProvider: serverResult.storageProvider || 'vybe_persistent_server',
-          privateEncrypted: Boolean(serverResult.privateEncrypted),
-          fileName: serverResult.fileName || fileName,
-          mimeType: serverResult.mimeType || file.type || 'application/octet-stream',
-          fileSize: serverResult.sizeBytes ?? file.size,
+          url: mainUploaded.url,
+          verifiedPlaybackUrl: mainUploaded.url,
+          mediaId,
+          storagePath: mainUploaded.storagePath,
+          posterUrl: permanentPosterUrl,
+          durationSec: clientDurationSec,
+          width: clientWidth,
+          height: clientHeight,
+          sha256,
+          videoStatus: 'ready',
+          fileName: workingName,
+          mimeType: resolvedMime,
+          fileSize: workingFile.size,
           storageBacked: true,
+          storageProvider: 'firebase_storage',
         };
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 700));
+        }
       }
+    }
 
-      if (requirePersistent || visibility === 'private' || throwOnServerError) {
-        onStage?.('error');
-        throw new Error(serverResult.error || 'Persistent media upload failed. Please retry.');
-      }
+    if (lastErr) {
+      console.warn('Primary Firebase Storage upload failed, attempting server fallback:', lastErr);
     }
   }
 
-  // Optional direct Firebase Storage path (only when explicitly enabled via VITE_FIREBASE_STORAGE_ENABLED=true)
-  if (uid && FIREBASE_STORAGE_ENABLED) {
-    try {
-      const cleanName = (fileName || `vybe_${Date.now()}`)
-        .replace(/[^a-zA-Z0-9._-]/g, '_')
-        .slice(0, 64);
-      const storageRef = ref(
-        storage,
-        `vybe-uploads/${folder}/${uid}/${Date.now()}_${cleanName}`
-      );
+  // 2) Server Persistent Media Pipeline (used for private AES-256-GCM chat media, FFmpeg transcoding, or cloud fallback)
+  if (resolvedToken) {
+    const serverResult = await uploadToServerMediaEndpoint({
+      file: workingFile,
+      fileName: workingName,
+      token: resolvedToken,
+      visibility,
+      threadId,
+      recipientHandle,
+      e2eeEncrypted,
+      isVideo,
+      onProgress,
+      onStage,
+    });
 
-      const url = await new Promise<string>((resolve, reject) => {
-        const task = uploadBytesResumable(storageRef, file, {
-          contentType: file.type || undefined,
+    if (serverResult.ok && serverResult.url && serverResult.storageBacked) {
+      let verifiedPlayableUrl = serverResult.verifiedPlaybackUrl || serverResult.url;
+      if (isVideo) {
+        if (serverResult.videoStatus !== 'ready') {
+          onStage?.('error');
+          throw new Error('Server video processing did not finish cleanly. Please retry.');
+        }
+        onStage?.('verifying');
+        onProgress?.(95);
+        const check = await verifyUploadedVideoUrl(serverResult.url, {
+          isPrivate: visibility === 'private',
+          verifiedPlaybackUrl: serverResult.verifiedPlaybackUrl,
+          getAuthToken: getAuthToken || (async () => resolvedToken),
         });
-        const abortTimer = window.setTimeout(() => {
-          try {
-            task.cancel();
-          } catch {
-            // ignore
-          }
-          reject(new Error('Storage upload timed out'));
-        }, 8000);
-
-        task.on(
-          'state_changed',
-          (snap) => {
-            const pct =
-              snap.totalBytes > 0
-                ? Math.round(35 + (snap.bytesTransferred / snap.totalBytes) * 60)
-                : 70;
-            onProgress?.(pct);
-          },
-          (err) => {
-            window.clearTimeout(abortTimer);
-            reject(err);
-          },
-          async () => {
-            window.clearTimeout(abortTimer);
-            try {
-              const dl = await getDownloadURL(task.snapshot.ref);
-              resolve(dl);
-            } catch (e) {
-              reject(e);
-            }
-          }
-        );
-      });
+        if (!check.ok) {
+          onStage?.('error');
+          throw new Error(check.error || 'Uploaded video failed playback verification.');
+        }
+        verifiedPlayableUrl = check.playableUrl || verifiedPlayableUrl;
+      }
 
       onProgress?.(100);
       onStage?.('ready');
       return {
-        url,
-        posterUrl: clientPosterUrl,
-        durationSec: clientDurationSec,
-        fileName,
-        mimeType: file.type || 'application/octet-stream',
-        fileSize: file.size,
+        url: serverResult.url,
+        verifiedPlaybackUrl: verifiedPlayableUrl,
+        mediaId: serverResult.mediaId,
+        storagePath: serverResult.storagePath,
+        originalStoragePath: serverResult.originalStoragePath,
+        posterUrl: serverResult.posterUrl || clientPosterUrl,
+        durationSec: serverResult.durationSec ?? clientDurationSec,
+        width: serverResult.width ?? clientWidth,
+        height: serverResult.height ?? clientHeight,
+        videoCodec: serverResult.videoCodec,
+        audioCodec: serverResult.audioCodec,
+        transcoded: serverResult.transcoded,
+        deduplicated: serverResult.deduplicated,
+        videoStatus: serverResult.videoStatus ?? 'ready',
+        sha256: serverResult.sha256 || sha256,
+        storageProvider: serverResult.storageProvider || 'vybe_persistent_server',
+        privateEncrypted: Boolean(serverResult.privateEncrypted),
+        fileName: serverResult.fileName || workingName,
+        mimeType: serverResult.mimeType || resolvedMime,
+        fileSize: serverResult.sizeBytes ?? workingFile.size,
         storageBacked: true,
-        storageProvider: 'firebase_storage',
       };
-    } catch {
-      if (requirePersistent) {
-        onStage?.('error');
-        throw new Error('Cloud storage upload failed. Please retry.');
-      }
     }
+
+    if (requirePersistent || visibility === 'private' || throwOnServerError) {
+      onStage?.('error');
+      throw new Error(serverResult.error || 'Persistent media upload failed. Please retry.');
+    }
+  } else if (requirePersistent || visibility === 'private') {
+    onStage?.('error');
+    throw new Error('Please sign in so your media can be uploaded to persistent storage.');
   }
 
   if (requirePersistent) {
     onStage?.('error');
-    throw new Error('Could not verify persistent media upload. Temporary browser storage is disabled for posts.');
+    throw new Error(
+      'Could not verify persistent media upload. Temporary browser storage is disabled for posts.'
+    );
   }
 
-  // Non-post local preview fallback (e.g., offline avatar draft)
+  // Non-post local preview fallback (only when requirePersistent is false and not signed in)
   onProgress?.(85);
   let fallbackUrl: string;
-  if (isImage && file instanceof File) {
+  if (isImage && workingFile instanceof File) {
     try {
-      fallbackUrl = await compressImageToDataUrl(file);
+      fallbackUrl = await compressImageToDataUrl(workingFile);
     } catch {
-      fallbackUrl = URL.createObjectURL(file);
+      fallbackUrl = URL.createObjectURL(workingFile);
     }
   } else {
-    fallbackUrl = URL.createObjectURL(file);
+    fallbackUrl = URL.createObjectURL(workingFile);
   }
 
   onProgress?.(100);
+  onStage?.('ready');
   return {
     url: fallbackUrl,
     posterUrl: clientPosterUrl,
     durationSec: clientDurationSec,
-    fileName,
-    mimeType: file.type || 'application/octet-stream',
-    fileSize: file.size,
+    width: clientWidth,
+    height: clientHeight,
+    fileName: workingName,
+    mimeType: resolvedMime,
+    fileSize: workingFile.size,
     storageBacked: false,
   };
 }

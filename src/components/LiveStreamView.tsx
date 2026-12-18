@@ -277,11 +277,8 @@ export function LiveStreamView({
               <span className="text-xs font-bold text-white truncate">
                 {liveHostHandle}
               </span>
-              {(liveHostVerified || isOfficialVybeAccount({ uid: liveHostUid })) && (
-                <VerifiedBadge
-                  size="xs"
-                  isOfficial={isOfficialVybeAccount({ uid: liveHostUid })}
-                />
+              {isOfficialVybeAccount({ uid: liveHostUid, handle: liveHostHandle }) && (
+                <VerifiedBadge size="xs" isOfficial />
               )}
             </div>
             {giftsVisible && (
@@ -478,13 +475,8 @@ export function LiveStreamView({
                 } font-bold mr-1.5 inline-flex items-center gap-1 align-baseline`}
               >
                 <span>{msg.user}</span>
-                {(msg.verified || isOfficialVybeAccount({ uid: msg.uid })) && (
-                  <VerifiedBadge
-                    size="xs"
-                    isOfficial={Boolean(
-                      msg.isOfficialAccount || isOfficialVybeAccount({ uid: msg.uid })
-                    )}
-                  />
+                {isOfficialVybeAccount({ uid: msg.uid, handle: msg.user }) && (
+                  <VerifiedBadge size="xs" isOfficial />
                 )}
               </span>
               <span>{msg.text}</span>

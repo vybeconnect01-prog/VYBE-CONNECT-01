@@ -1097,17 +1097,10 @@ export function DiscoverVideoLounge({
                         <span className="font-display font-bold text-sm text-white truncate">
                           {activeMatch.name}
                         </span>
-                        {(activeMatch.verified ||
-                          activeMatch.isOfficialAccount ||
-                          isOfficialVybeAccount({ uid: activeMatch.uid })) && (
-                          <VerifiedBadge
-                            size="xs"
-                            isOfficial={Boolean(
-                              activeMatch.isOfficialAccount ||
-                                isOfficialVybeAccount({ uid: activeMatch.uid })
-                            )}
-                          />
-                        )}
+                        {isOfficialVybeAccount({
+                          uid: activeMatch.uid,
+                          handle: activeMatch.handle,
+                        }) && <VerifiedBadge size="xs" isOfficial />}
                       </div>
                       <div className="text-[11px] text-vybeCyan truncate">
                         {activeMatch.handle} · {activeMatch.city}
@@ -1357,17 +1350,10 @@ export function DiscoverVideoLounge({
                       <span className="text-xs font-bold text-white truncate">
                         {item.candidate.name}
                       </span>
-                      {(item.candidate.verified ||
-                        item.candidate.isOfficialAccount ||
-                        isOfficialVybeAccount({ uid: item.candidate.uid })) && (
-                        <VerifiedBadge
-                          size="xs"
-                          isOfficial={Boolean(
-                            item.candidate.isOfficialAccount ||
-                              isOfficialVybeAccount({ uid: item.candidate.uid })
-                          )}
-                        />
-                      )}
+                      {isOfficialVybeAccount({
+                        uid: item.candidate.uid,
+                        handle: item.candidate.handle,
+                      }) && <VerifiedBadge size="xs" isOfficial />}
                     </div>
                     <div className="text-[11px] text-zinc-400 truncate">
                       {item.candidate.city} · {item.when} · {item.duration}

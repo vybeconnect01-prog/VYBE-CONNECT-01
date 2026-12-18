@@ -25,6 +25,7 @@ import { getInitials } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstallBanner';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 interface DesktopSidebarProps {
@@ -323,18 +324,19 @@ export function DesktopSidebar({
             className="flex items-center gap-2 min-w-0 text-left cursor-pointer"
           >
             <div className="w-8 h-8 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-              <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center text-[11px] font-bold text-white">
-                {getInitials(user.name)}
-              </div>
+              <UserAvatar
+                uid={user.uid}
+                handle={user.handle}
+                name={user.name}
+                src={user.avatarUrl}
+                sizeClass="w-full h-full"
+              />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1 min-w-0">
                 <div className="text-xs font-bold text-white truncate">{user.name}</div>
-                {user.verified && (
-                  <VerifiedBadge
-                    size="xs"
-                    isOfficial={isOfficialVybeAccount({ uid: user.uid })}
-                  />
+                {isOfficialVybeAccount({ uid: user.uid, handle: user.handle }) && (
+                  <VerifiedBadge size="xs" isOfficial />
                 )}
                 {premiumActive && showPremiumBadge && (
                   <VybePremiumBadge active size="xs" />

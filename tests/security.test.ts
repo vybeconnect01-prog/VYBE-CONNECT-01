@@ -534,7 +534,7 @@ async function runTests() {
       getSqlDb()
         .prepare('UPDATE user_accounts SET followers_count = 5000 WHERE uid = ?')
         .run('uid_spoof_1');
-      const searchRes = searchPublicVybeUsers({ query: 'Vybe Connect 01', limit: 20 });
+      const searchRes = searchPublicVybeUsers({ query: 'Vybe Connect', limit: 20 });
       const spoofResult = searchRes.find((u) => u.uid === 'uid_spoof_1');
       const officialResult = searchRes.find((u) => u.uid === OFFICIAL_VYBE_UID);
       assert.ok(officialResult && officialResult.verified === true && officialResult.isOfficialAccount === true);
@@ -544,12 +544,12 @@ async function runTests() {
       const revokeOfficial = setUserVerifiedByAdmin(OFFICIAL_VYBE_UID, false);
       assert.equal(revokeOfficial.ok, false);
 
-      // Admin can explicitly grant and revoke verification for a regular account by UID
+      // Regular accounts are strictly blocked from receiving blue verified badges
       const granted = setUserVerifiedByAdmin('uid_spoof_1', true);
-      assert.equal(granted.ok, true);
-      if (granted.ok) assert.equal(granted.user.verified, true);
-      assert.equal(getUserAccountByUid('uid_spoof_1')?.verified, true);
-      assert.ok(getPublicVerificationRegistry().verifiedUids.includes('uid_spoof_1'));
+      assert.equal(granted.ok, false);
+      assert.equal(granted.status, 403);
+      assert.equal(getUserAccountByUid('uid_spoof_1')?.verified, false);
+      assert.equal(getPublicVerificationRegistry().verifiedUids.includes('uid_spoof_1'), false);
 
       const revoked = setUserVerifiedByAdmin('uid_spoof_1', false);
       assert.equal(revoked.ok, true);
@@ -599,8 +599,9 @@ async function runTests() {
         email: 'sandbox.creator@example.com',
         ageVerified: true,
       });
-      // Give the account a profile verified badge WITHOUT KYC approval — must still be blocked
-      setUserVerifiedByAdmin(creatorUid, true);
+      // Attempt to verify regular creator account is blocked; KYC gate must still enforce 403 on withdrawal
+      const deniedVerify = setUserVerifiedByAdmin(creatorUid, true);
+      assert.equal(deniedVerify.ok, false);
 
       ensureServerWallet(creatorUid, '@wd_sandbox_creator');
       getSqlDb()

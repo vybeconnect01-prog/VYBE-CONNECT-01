@@ -253,6 +253,24 @@ export function CameraCreateStudio({
     autoPublishRef.current = autoPublishAfterUpload;
   }, [autoPublishAfterUpload]);
 
+  // Persist lightweight draft metadata (caption, category, sound) without storing Base64 media blobs
+  useEffect(() => {
+    if (!open || !capturedKind) return;
+    try {
+      const draftMeta = {
+        caption: caption.slice(0, 280),
+        category,
+        sound: selectedSound,
+        textCardCopy: textCardCopy.slice(0, 180),
+        postVisibility,
+        updatedAt: Date.now(),
+      };
+      localStorage.setItem('vybe_create_draft_v1', JSON.stringify(draftMeta));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [open, capturedKind, caption, category, selectedSound, textCardCopy, postVisibility]);
+
   // Live Games & Live Polls for Host
   const [hostArcadeOpen, setHostArcadeOpen] = useState(false);
   const [pollComposerOpen, setPollComposerOpen] = useState(false);
@@ -473,6 +491,35 @@ export function CameraCreateStudio({
     }
     if (prefillTag) {
       setCaption(`Joining ${prefillTag} on VYBE CONNECT! #VybeConnect`);
+    } else {
+      try {
+        const rawDraft = localStorage.getItem('vybe_create_draft_v1');
+        if (rawDraft) {
+          const parsed = JSON.parse(rawDraft) as {
+            caption?: string;
+            category?: string;
+            textCardCopy?: string;
+            postVisibility?: 'public' | 'private';
+            updatedAt?: number;
+          };
+          if (parsed.updatedAt && Date.now() - parsed.updatedAt < 48 * 60 * 60 * 1000) {
+            if (typeof parsed.caption === 'string' && parsed.caption.trim()) {
+              setCaption(parsed.caption);
+            }
+            if (typeof parsed.category === 'string' && COMMUNITY_CATEGORIES.includes(parsed.category)) {
+              setCategory(parsed.category);
+            }
+            if (typeof parsed.textCardCopy === 'string' && parsed.textCardCopy.trim()) {
+              setTextCardCopy(parsed.textCardCopy);
+            }
+            if (parsed.postVisibility === 'private' || parsed.postVisibility === 'public') {
+              setPostVisibility(parsed.postVisibility);
+            }
+          }
+        }
+      } catch {
+        // ignore invalid draft cache
+      }
     }
   }, [open, prefillTag, preselectedSound]);
 
@@ -693,39 +740,48 @@ export function CameraCreateStudio({
     uploaded: MediaUploadResult | null,
     visibility: 'public' | 'private',
     asDraft: boolean
-  ) => ({
-    caption:
-      caption.trim() ||
-      (asDraft ? 'Draft Vybe' : 'Fresh Vybe on VYBE CONNECT #VybeConnect'),
-    sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
-    soundId: selectedSoundMeta?.id,
-    soundUrl: selectedSoundMeta?.audioUrl,
-    soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
-    soundEndSec:
-      selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
-        ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
-        : undefined,
-    videoVolume,
-    musicVolume,
-    category,
-    themeIndex,
-    mediaUrl: asDraft ? capturedPreviewUrl : uploaded?.url,
-    posterUrl: uploaded?.posterUrl || capturedPosterUrl,
-    mediaType:
-      kind === 'video' ? ('video' as const) : kind === 'photo' ? ('image' as const) : undefined,
-    mediaId: uploaded?.mediaId,
-    storagePath: uploaded?.storagePath,
-    originalStoragePath: uploaded?.originalStoragePath,
-    mimeType: uploaded?.mimeType,
-    videoCodec: uploaded?.videoCodec,
-    audioCodec: uploaded?.audioCodec,
-    durationSec: uploaded?.durationSec ?? (videoDurationSec > 0 ? videoDurationSec : undefined),
-    fileSizeBytes: uploaded?.fileSize,
-    videoStatus: uploaded?.videoStatus ?? 'ready',
-    isPrivate: visibility === 'private',
-    clientRequestId: clientRequestIdRef.current,
-    asDraft,
-  });
+  ) => {
+    const safePoster =
+      uploaded?.posterUrl ||
+      (capturedPosterUrl &&
+      !capturedPosterUrl.startsWith('blob:') &&
+      !capturedPosterUrl.startsWith('data:')
+        ? capturedPosterUrl
+        : undefined);
+    return {
+      caption:
+        caption.trim() ||
+        (asDraft ? 'Draft Vybe' : 'Fresh Vybe on VYBE CONNECT #VybeConnect'),
+      sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
+      soundId: selectedSoundMeta?.id,
+      soundUrl: selectedSoundMeta?.audioUrl,
+      soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
+      soundEndSec:
+        selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
+          ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
+          : undefined,
+      videoVolume,
+      musicVolume,
+      category,
+      themeIndex,
+      mediaUrl: asDraft ? undefined : uploaded?.url,
+      posterUrl: safePoster,
+      mediaType:
+        kind === 'video' ? ('video' as const) : kind === 'photo' ? ('image' as const) : undefined,
+      mediaId: uploaded?.mediaId,
+      storagePath: uploaded?.storagePath,
+      originalStoragePath: uploaded?.originalStoragePath,
+      mimeType: uploaded?.mimeType,
+      videoCodec: uploaded?.videoCodec,
+      audioCodec: uploaded?.audioCodec,
+      durationSec: uploaded?.durationSec ?? (videoDurationSec > 0 ? videoDurationSec : undefined),
+      fileSizeBytes: uploaded?.fileSize,
+      videoStatus: uploaded?.videoStatus ?? 'ready',
+      isPrivate: visibility === 'private',
+      clientRequestId: clientRequestIdRef.current,
+      asDraft,
+    };
+  };
 
   const startAutoUpload = (
     fileOrBlob: File | Blob,
@@ -749,7 +805,8 @@ export function CameraCreateStudio({
           folder: kind === 'video' ? 'videos' : 'images',
           uid,
           getAuthToken,
-          preferServerUpload: true,
+          preferServerUpload: targetVisibility === 'private',
+          compressImage: kind === 'photo',
           requirePersistent: true,
           throwOnServerError: true,
           visibility: targetVisibility,
@@ -790,6 +847,11 @@ export function CameraCreateStudio({
               setUploadStage('ready');
               setUploadError(publishOutcome.error || 'Could not save post. Tap Publish to retry.');
             } else {
+              try {
+                localStorage.removeItem('vybe_create_draft_v1');
+              } catch {
+                // ignore
+              }
               releaseComposerVideo();
               stopStudioAudio();
             }
@@ -1093,6 +1155,11 @@ export function CameraCreateStudio({
 
       releaseComposerVideo();
       stopStudioAudio();
+      try {
+        localStorage.removeItem('vybe_create_draft_v1');
+      } catch {
+        // ignore
+      }
       clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     } finally {
       publishLockRef.current = false;
@@ -2279,6 +2346,27 @@ export function CameraCreateStudio({
             </div>
 
             <div className="space-y-4 py-4 my-auto">
+              {/* Streamlined 4-Step Flow Indicator */}
+              <div className="grid grid-cols-4 gap-1.5 text-[10px] font-bold">
+                {[
+                  { id: '1. Select', done: Boolean(capturedKind || capturedPreviewUrl) },
+                  { id: '2. Preview', done: Boolean(capturedPreviewUrl || capturedKind === 'text') },
+                  { id: '3. Caption', done: caption.trim().length > 0 },
+                  { id: '4. Publish', done: uploadStage === 'publishing' || autoUploadReady },
+                ].map((step) => (
+                  <div
+                    key={step.id}
+                    className={`px-2 py-1.5 rounded-lg border text-center truncate ${
+                      step.done
+                        ? 'bg-vybeCyan/15 border-vybeCyan/40 text-vybeCyan'
+                        : 'bg-white/5 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    {step.id}
+                  </div>
+                ))}
+              </div>
+
               {/* Preview Card */}
               <div
                 className={`relative w-full h-64 sm:h-72 rounded-2xl overflow-hidden border flex flex-col justify-end p-4 transition bg-black ${
@@ -2288,6 +2376,21 @@ export function CameraCreateStudio({
                 }`}
                 style={{ background: capturedPreviewUrl ? '#000000' : VIBE_THEMES[themeIndex].gradient }}
               >
+                {!capturedPreviewUrl && capturedKind !== 'text' && (
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-black/35">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-4 py-2.5 rounded-xl bg-vybeCyan text-black text-xs font-extrabold inline-flex items-center gap-2 shadow-lg hover:brightness-110 transition cursor-pointer"
+                    >
+                      <ImagePlus className="w-4 h-4" />
+                      <span>Select Photo or Video</span>
+                    </button>
+                    <p className="text-[11px] text-zinc-200 mt-2">
+                      Or publish a Text Card directly below
+                    </p>
+                  </div>
+                )}
                 {capturedPreviewUrl && capturedKind === 'photo' && (
                   <img
                     src={capturedPreviewUrl}

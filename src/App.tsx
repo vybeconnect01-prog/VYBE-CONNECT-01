@@ -82,6 +82,9 @@ import {
   initUserE2eeKeys,
 } from './lib/e2ee';
 import { OfflineIndicator } from './components/PWAInstallBanner';
+import { UserAvatar, notifyAvatarUpdated } from './components/UserAvatar';
+import { uploadMediaWithFallback } from './lib/mediaUpload';
+import { claimAudioFocus, releaseAudioFocus } from './lib/mediaPlaybackManager';
 import { SoundsDiscoverView } from './components/SoundsDiscoverView';
 import {
   DEFAULT_PREMIUM_PLAN_CONFIG,
@@ -330,6 +333,9 @@ export default function App() {
   const [viewedCreatorLoading, setViewedCreatorLoading] = useState(false);
   const creatorReturnSectionRef = useRef<AppSection>('home');
   const creatorLoadSeqRef = useRef(0);
+  const feedScrollTopRef = useRef<number>(0);
+  const [pendingNewPosts, setPendingNewPosts] = useState<VybePost[]>([]);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
 
   useEffect(() => {
     if (activeSection !== 'creator_profile' && viewedCreator) {
@@ -563,26 +569,204 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [fbUser, biometricStatus.enabled, biometricStatus.protectLogin]);
 
+  const hardwareBackStateRef = useRef<{
+    exitConfirmOpen: boolean;
+    hasModalOverlay: boolean;
+    activeSection: AppSection;
+    feedMode: FeedMode;
+    activeInboxThreadId: string | null;
+  }>({
+    exitConfirmOpen: false,
+    hasModalOverlay: false,
+    activeSection: 'home',
+    feedMode: 'foryou',
+    activeInboxThreadId: null,
+  });
+
+  const dismissTopModalOverlay = useCallback((): boolean => {
+    if (confirmGiftPending) {
+      setConfirmGiftPending(null);
+      return true;
+    }
+    if (pendingBiometricChallenge) {
+      const resolve = pendingBiometricChallenge.resolve;
+      setPendingBiometricChallenge(null);
+      resolve(null);
+      return true;
+    }
+    if (biometricSetupOpen) {
+      setBiometricSetupOpen(false);
+      return true;
+    }
+    if (reportTarget) {
+      setReportTarget(null);
+      return true;
+    }
+    if (watchHistoryModalOpen) {
+      setWatchHistoryModalOpen(false);
+      return true;
+    }
+    if (discoveryPrefsModalOpen) {
+      setDiscoveryPrefsModalOpen(false);
+      return true;
+    }
+    if (editProfileOpen) {
+      setEditProfileOpen(false);
+      return true;
+    }
+    if (topUpOpen) {
+      setTopUpOpen(false);
+      return true;
+    }
+    if (authModalOpen) {
+      setAuthModalOpen(false);
+      return true;
+    }
+    if (createModalOpen) {
+      setCreateModalOpen(false);
+      setCreatePrefillTag('');
+      setPreselectedStudioSound(null);
+      return true;
+    }
+    if (globalSearchOpen) {
+      setGlobalSearchOpen(false);
+      return true;
+    }
+    if (mobileHubOpen) {
+      setMobileHubOpen(false);
+      return true;
+    }
+    if (commentPostId) {
+      setCommentPostId(null);
+      return true;
+    }
+    if (giftTarget) {
+      setGiftTarget(null);
+      return true;
+    }
+    return false;
+  }, [
+    confirmGiftPending,
+    pendingBiometricChallenge,
+    biometricSetupOpen,
+    reportTarget,
+    watchHistoryModalOpen,
+    discoveryPrefsModalOpen,
+    editProfileOpen,
+    topUpOpen,
+    authModalOpen,
+    createModalOpen,
+    globalSearchOpen,
+    mobileHubOpen,
+    commentPostId,
+    giftTarget,
+  ]);
+
+  const dismissTopModalOverlayRef = useRef(dismissTopModalOverlay);
+  dismissTopModalOverlayRef.current = dismissTopModalOverlay;
+
+  hardwareBackStateRef.current = {
+    exitConfirmOpen,
+    hasModalOverlay: Boolean(
+      confirmGiftPending ||
+        pendingBiometricChallenge ||
+        biometricSetupOpen ||
+        reportTarget ||
+        watchHistoryModalOpen ||
+        discoveryPrefsModalOpen ||
+        editProfileOpen ||
+        topUpOpen ||
+        authModalOpen ||
+        createModalOpen ||
+        globalSearchOpen ||
+        mobileHubOpen ||
+        commentPostId ||
+        giftTarget
+    ),
+    activeSection,
+    feedMode,
+    activeInboxThreadId: hardwareBackStateRef.current.activeInboxThreadId,
+  };
+
   useEffect(() => {
-    const syncProtectedAdminRoute = () => {
-      if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
+    const isAdminUrl = () =>
+      window.location.pathname === '/admin' || window.location.hash === '#admin';
+
+    const pushGuardState = () => {
+      try {
+        if (!isAdminUrl()) {
+          window.history.pushState({ vybeGuard: true }, '', window.location.href);
+        }
+      } catch {
+        // ignore history API errors
+      }
+    };
+
+    if (isAdminUrl()) {
+      setActiveSection('admin');
+    } else if (!window.history.state?.vybeGuard && !window.history.state?.vybeCreatorUid) {
+      pushGuardState();
+    }
+
+    const handleHashChange = () => {
+      if (isAdminUrl()) {
+        setActiveSection('admin');
+      }
+    };
+
+    const handlePopState = () => {
+      if (isAdminUrl()) {
         setActiveSection('admin');
         return;
       }
-      setActiveSection((prev) => {
-        if (prev === 'creator_profile' && !window.history.state?.vybeCreatorUid) {
-          setViewedCreator(null);
-          return creatorReturnSectionRef.current || 'home';
-        }
-        return prev;
-      });
+      const st = hardwareBackStateRef.current;
+
+      if (st.exitConfirmOpen) {
+        setExitConfirmOpen(false);
+        pushGuardState();
+        return;
+      }
+
+      if (st.hasModalOverlay && dismissTopModalOverlayRef.current()) {
+        pushGuardState();
+        return;
+      }
+
+      if (st.activeSection === 'inbox' && st.activeInboxThreadId) {
+        setPendingInboxThread({ threadId: '', seq: Date.now() });
+        setActiveInboxThreadId(null);
+        pushGuardState();
+        return;
+      }
+
+      if (st.activeSection === 'creator_profile') {
+        setViewedCreator(null);
+        setViewedCreatorLoading(false);
+        setActiveSection(creatorReturnSectionRef.current || 'home');
+        pushGuardState();
+        return;
+      }
+
+      if (st.activeSection !== 'home') {
+        setActiveSection('home');
+        pushGuardState();
+        return;
+      }
+
+      if (st.feedMode !== 'foryou') {
+        setFeedMode('foryou');
+        pushGuardState();
+        return;
+      }
+
+      setExitConfirmOpen(true);
     };
-    syncProtectedAdminRoute();
-    window.addEventListener('hashchange', syncProtectedAdminRoute);
-    window.addEventListener('popstate', syncProtectedAdminRoute);
+
+    window.addEventListener('hashchange', handleHashChange);
+    window.addEventListener('popstate', handlePopState);
     return () => {
-      window.removeEventListener('hashchange', syncProtectedAdminRoute);
-      window.removeEventListener('popstate', syncProtectedAdminRoute);
+      window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('popstate', handlePopState);
     };
   }, []);
 
@@ -732,12 +916,14 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [activeInboxThreadId, setActiveInboxThreadId] = useState<string | null>(null);
+  hardwareBackStateRef.current.activeInboxThreadId = activeInboxThreadId;
   const activeInboxThreadIdRef = useRef<string | null>(null);
   const activeSectionRef = useRef<AppSection>(activeSection);
   const threadsRef = useRef<DirectMessageThread[]>(threads);
   const unresolvedPeerKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     activeInboxThreadIdRef.current = activeSection === 'inbox' ? activeInboxThreadId : null;
+    hardwareBackStateRef.current.activeInboxThreadId = activeSection === 'inbox' ? activeInboxThreadId : null;
   }, [activeInboxThreadId, activeSection]);
   useEffect(() => {
     if (activeSection !== 'inbox') {
@@ -2334,71 +2520,122 @@ export default function App() {
       }
 
       try {
-        const dataUrl = await encodeAvatarFileToDataUrl(file);
         const targetUid = fbUser?.uid || user.uid || 'guest-preview';
-        saveProfileAvatar(targetUid, dataUrl);
-        setUser((prev) => ({ ...prev, avatarUrl: dataUrl }));
+        const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        const uploaded = await uploadMediaWithFallback({
+          file,
+          folder: 'avatars',
+          uid: fbUser?.uid ?? null,
+          fileName: file.name || 'avatar.jpg',
+          authToken,
+          visibility: 'public',
+          compressImage: true,
+        });
+
+        const resolvedUrl = uploaded.url;
+        if (!resolvedUrl) {
+          showToast('Unable to save profile photo. Please retry.', '⚠️');
+          return;
+        }
+
+        const persistentUrl =
+          !resolvedUrl.startsWith('data:') && !resolvedUrl.startsWith('blob:')
+            ? resolvedUrl
+            : undefined;
+        const cacheBustedPreview = persistentUrl ? `${persistentUrl}${persistentUrl.includes('?') ? '&' : '?'}v=${Date.now()}` : resolvedUrl;
+
+        saveProfileAvatar(targetUid, cacheBustedPreview);
+        setUser((prev) => ({ ...prev, avatarUrl: cacheBustedPreview }));
         setPosts((prev) =>
           prev.map((p) =>
             p.isMine || p.authorUid === targetUid
-              ? { ...p, authorAvatarUrl: dataUrl }
+              ? { ...p, authorAvatarUrl: cacheBustedPreview }
               : p
           )
         );
+        notifyAvatarUpdated({ uid: targetUid, handle: user.handle }, persistentUrl || cacheBustedPreview);
         showToast('Profile photo updated!', '📸');
 
-        if (fbUser) {
-          try {
-            const token = await fbUser.getIdToken();
-            const safeFileName = file.name.replace(/[^\x20-\x7E]/g, '_') || 'avatar.jpg';
-            const res = await fetch('/api/media/upload', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': file.type || 'image/jpeg',
-                'X-File-Name': safeFileName,
-              },
-              body: file,
-            });
-            let resolvedUrl = dataUrl;
-            if (res.ok) {
-              const data = (await res.json()) as { url?: string };
-              if (data.url) {
-                resolvedUrl = data.url;
-                saveProfileAvatar(targetUid, data.url);
-                setUser((prev) => ({ ...prev, avatarUrl: data.url }));
-                setPosts((prev) =>
-                  prev.map((p) =>
-                    p.isMine || p.authorUid === targetUid
-                      ? { ...p, authorAvatarUrl: data.url }
-                      : p
-                  )
-                );
-              }
-            }
-            void fetch('/api/economy/profile-sync', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
-                handle: user.handle,
-                displayName: user.name,
-                avatarUrl: resolvedUrl,
-              }),
-            }).catch(() => {
-              // ignore non-fatal avatar sync error
-            });
-          } catch {
-            // Keep local data URL avatar when server upload is unavailable
-          }
+        if (fbUser && persistentUrl) {
+          await updatePublicProfileInFirestore(fbUser.uid, {
+            avatarUrl: persistentUrl,
+          });
+          void fetch('/api/economy/profile-sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            },
+            body: JSON.stringify({
+              handle: user.handle,
+              displayName: user.name,
+              avatarUrl: persistentUrl,
+            }),
+          }).catch(() => {
+            // ignore non-fatal avatar sync error
+          });
         }
       } catch {
         showToast('Unable to load that photo. Please try another image.', '⚠️');
       }
     },
     [fbUser, showToast, user.handle, user.name, user.uid]
+  );
+
+  const handleUploadProfileCover = useCallback(
+    async (file: File): Promise<void> => {
+      const isImage =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name);
+      if (!isImage) {
+        showToast('Please select a valid cover image from your gallery.', '⚠️');
+        return;
+      }
+      try {
+        const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        const uploaded = await uploadMediaWithFallback({
+          file,
+          folder: 'covers',
+          uid: fbUser?.uid ?? null,
+          fileName: file.name || 'cover.jpg',
+          authToken,
+          visibility: 'public',
+          compressImage: true,
+        });
+        const resolvedUrl = uploaded.url;
+        if (!resolvedUrl) {
+          showToast('Unable to upload cover image. Please retry.', '⚠️');
+          return;
+        }
+        const persistentUrl =
+          !resolvedUrl.startsWith('data:') && !resolvedUrl.startsWith('blob:')
+            ? resolvedUrl
+            : undefined;
+        setUser((prev) => ({ ...prev, coverUrl: resolvedUrl }));
+        showToast('Profile cover updated!', '🖼️');
+
+        if (fbUser && persistentUrl) {
+          await updatePublicProfileInFirestore(fbUser.uid, {
+            coverUrl: persistentUrl,
+          });
+          void fetch('/api/economy/profile-sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            },
+            body: JSON.stringify({
+              handle: user.handle,
+              displayName: user.name,
+              coverUrl: persistentUrl,
+            }),
+          }).catch(() => {});
+        }
+      } catch {
+        showToast('Unable to update cover photo. Please try another image.', '⚠️');
+      }
+    },
+    [fbUser, showToast, user.handle, user.name]
   );
 
   // 1. Check server health, load catalog/economy config & recommendation ranking
@@ -2626,12 +2863,10 @@ export default function App() {
                 handle: sp.authorHandle,
                 avatarInitials: getInitials(sp.authorName || sp.authorHandle),
                 authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
-                verified: Boolean(
-                  sp.authorVerified ||
-                    sp.authorIsOfficial ||
-                    isOfficialVybeAccount({ uid: sp.authorUid }) ||
-                    (isSeedSameUid && seedCreator?.verified)
-                ),
+                verified: isOfficialVybeAccount({
+                  uid: sp.authorUid,
+                  handle: sp.authorHandle,
+                }),
                 followed: followsHydratedRef.current
                   ? followedHandlesRef.current.has(handleLower)
                   : false,
@@ -2693,20 +2928,31 @@ export default function App() {
           const serverById = new Map(uniqueServer.map((p) => [p.id, p]));
           currentPool = [...uniqueServer, ...INITIAL_POSTS];
 
+          const deferredNewOnes: VybePost[] = [];
           setPosts((prev) => {
             const prevById = new Map(prev.map((p) => [p.id, p]));
-            const mergedServer = uniqueServer.map((srv) => {
+            const userScrolledMidFeed =
+              feedScrollTopRef.current > 120 &&
+              prev.some((p) => !seedIds.has(p.id)) &&
+              !options?.resetPrivateState;
+
+            const mergedServer: VybePost[] = [];
+            for (const srv of uniqueServer) {
               const prior = prevById.get(srv.id);
-              return prior
-                ? {
-                    ...srv,
-                    liked: prior.liked,
-                    saved: prior.saved,
-                    reposted: prior.reposted,
-                    likes: Math.max(srv.likes, prior.likes),
-                  }
-                : srv;
-            });
+              if (prior) {
+                mergedServer.push({
+                  ...srv,
+                  liked: prior.liked,
+                  saved: prior.saved,
+                  reposted: prior.reposted,
+                  likes: Math.max(srv.likes, prior.likes),
+                });
+              } else if (userScrolledMidFeed) {
+                deferredNewOnes.push(srv);
+              } else {
+                mergedServer.push(srv);
+              }
+            }
             const preservedFirestoreOnly = prev
               .filter(
                 (p) =>
@@ -2728,12 +2974,22 @@ export default function App() {
             });
             return [...mergedServer, ...preservedFirestoreOnly, ...refreshedSeeds];
           });
+
+          if (deferredNewOnes.length > 0) {
+            setPendingNewPosts((prev) => {
+              const seen = new Set(prev.map((p) => p.id));
+              return [...deferredNewOnes.filter((p) => !seen.has(p.id)), ...prev];
+            });
+          }
         }
       } catch {
         // Keep available feed if server social posts endpoint is temporarily unreachable
       }
 
       if (!rankWithRecs || seq !== feedHydrationSeqRef.current) return;
+
+      // Avoid interrupting the active viewport when the user has already scrolled down
+      if (feedScrollTopRef.current > 120) return;
 
       try {
         const recRes = await fetch('/api/recommendations', {
@@ -4991,6 +5247,7 @@ export default function App() {
         audioEl.pause();
       }
       vybeSoundEngine.stop();
+      releaseAudioFocus('home-bg-audio');
       return;
     }
 
@@ -5031,7 +5288,12 @@ export default function App() {
       audioEl.volume = musicVol;
       if (musicVol === 0) {
         audioEl.pause();
+        releaseAudioFocus('home-bg-audio');
       } else {
+        claimAudioFocus('home-bg-audio', () => {
+          audioEl.pause();
+          vybeSoundEngine.stop();
+        });
         void audioEl.play().catch(() => {
           // Playback waiting for user gesture
         });
@@ -5045,6 +5307,7 @@ export default function App() {
 
     if (musicVol === 0) {
       vybeSoundEngine.stop();
+      releaseAudioFocus('home-bg-audio');
       return;
     }
 
@@ -5052,6 +5315,10 @@ export default function App() {
       activePost?.sound,
       activePost?.themeIndex ?? 0
     );
+    claimAudioFocus('home-bg-audio', () => {
+      if (phoneAudioRef.current) phoneAudioRef.current.pause();
+      vybeSoundEngine.stop();
+    });
     vybeSoundEngine.setVolume(musicVol);
     vybeSoundEngine.start(themeIdx, musicVol);
   }, [
@@ -5079,6 +5346,7 @@ export default function App() {
         phoneAudioRef.current.pause();
       }
       vybeSoundEngine.stop();
+      releaseAudioFocus('home-bg-audio');
     };
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
@@ -7185,7 +7453,12 @@ export default function App() {
       handle: savedServerPost.authorHandle || user.handle,
       avatarInitials: getInitials(savedServerPost.authorName || user.name),
       authorAvatarUrl: savedServerPost.authorAvatarUrl || user.avatarUrl,
-      verified: Boolean(savedServerPost.authorVerified || savedServerPost.authorIsOfficial || user.verified),
+      verified: isOfficialVybeAccount({
+        uid: fbUser.uid,
+        handle: savedServerPost.authorHandle || user.handle,
+        email: fbUser.email,
+        emailVerified: fbUser.emailVerified,
+      }),
       followed: false,
       isMine: true,
       caption,
@@ -8995,20 +9268,10 @@ export default function App() {
             avatarUrl: resolvedAvatar,
             avatarInitials:
               fsCreator?.avatarInitials || getInitials(resolvedName) || prev.avatarInitials,
-            verified:
-              srvProfile && typeof srvProfile.verified === 'boolean'
-                ? Boolean(
-                    srvProfile.verified ||
-                      fsCreator?.verified ||
-                      resolvedDirectoryUser?.verified ||
-                      isOfficialVybeAccount({ uid: finalUid })
-                  )
-                : Boolean(
-                    fsCreator?.verified ||
-                      resolvedDirectoryUser?.verified ||
-                      prev.verified ||
-                      isOfficialVybeAccount({ uid: finalUid })
-                  ),
+            verified: isOfficialVybeAccount({
+              uid: finalUid,
+              handle: resolvedHandle,
+            }),
             interests: resolvedInterests,
             followersCount:
               typeof fsCreator?.followersCount === 'number' && fsCreator.followersCount > 0
@@ -9091,9 +9354,13 @@ export default function App() {
           userMeta?.avatarUrl ||
           seedCreator?.avatarUrl ||
           (matchCand as (MatchCandidate & { avatarUrl?: string }) | undefined)?.avatarUrl,
-        verified: Boolean(
-          userMeta?.verified || userMeta?.isOfficialAccount || seedCreator?.verified
-        ),
+        verified: isOfficialVybeAccount({
+          uid:
+            (userMeta?.uid && isLikelyFirebaseUid(userMeta.uid) ? userMeta.uid : '') ||
+            seedCreator?.uid ||
+            '',
+          handle: cleanHandle,
+        }),
         followed: followedHandles.some(
           (h) => h.toLowerCase() === cleanHandle.toLowerCase()
         ),
@@ -9167,18 +9434,23 @@ export default function App() {
 
   if (!authInitialized) {
     return (
-      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#10101B] text-white overflow-hidden">
+      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#050507] text-white overflow-hidden">
         <div className="flex flex-col items-center gap-3 animate-pulse">
-          <div className="flex items-center gap-1.5">
-            <span className="font-display font-extrabold italic text-2xl text-white">
-              VYBE
-            </span>
-            <span className="font-display font-extrabold text-xl text-vybeCyan">
-              CONNECT
+          <div className="flex flex-col items-center leading-none">
+            <div className="flex items-center gap-1.5">
+              <span className="font-display font-extrabold italic text-2xl text-white tracking-tight">
+                VYBE
+              </span>
+              <span className="font-display font-extrabold text-xl text-vybeCyan tracking-tight">
+                CONNECT
+              </span>
+            </div>
+            <span className="text-[11px] font-medium lowercase tracking-[0.28em] text-white text-center mt-1">
+              africa
             </span>
           </div>
-          <p className="text-xs text-zinc-400 tracking-wide">
-            Preparing your session...
+          <p className="text-xs text-zinc-400 tracking-wide mt-1">
+            WATCH • CONNECT • CHAT • CREATE • EARN
           </p>
         </div>
       </div>
@@ -9219,12 +9491,17 @@ export default function App() {
                 <ArrowLeft className="w-4 h-4 text-vybeCyan" />
                 <span>Back to Sign In</span>
               </button>
-              <div className="flex items-center gap-1.5">
-                <span className="font-display font-extrabold italic text-sm text-white">
-                  VYBE
-                </span>
-                <span className="font-display font-extrabold text-xs text-vybeCyan">
-                  LEGAL &amp; SAFETY
+              <div className="flex flex-col items-center leading-none">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-display font-extrabold italic text-sm text-white">
+                    VYBE
+                  </span>
+                  <span className="font-display font-extrabold text-xs text-vybeCyan">
+                    CONNECT
+                  </span>
+                </div>
+                <span className="text-[8px] font-medium lowercase tracking-[0.26em] text-white text-center mt-0.5">
+                  africa
                 </span>
               </div>
             </header>
@@ -9305,18 +9582,14 @@ export default function App() {
             }}
             className="w-full text-left bg-[#161627]/95 backdrop-blur-xl border border-blue-500/40 rounded-2xl p-3 shadow-2xl flex items-center gap-3 hover:border-blue-400 transition cursor-pointer"
           >
-            <div className="relative w-10 h-10 rounded-full shrink-0 overflow-hidden bg-vybePurple/30 border border-white/15 flex items-center justify-center text-xs font-bold text-white">
-              {inAppNotifBanner.avatarUrl ? (
-                <img
-                  src={inAppNotifBanner.avatarUrl}
-                  alt={inAppNotifBanner.title}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <span>{inAppNotifBanner.initials}</span>
-              )}
-              <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-blue-500 border-2 border-[#161627]" />
-            </div>
+            <UserAvatar
+              name={inAppNotifBanner.title}
+              src={inAppNotifBanner.avatarUrl}
+              sizeClass="w-10 h-10"
+              showOnlineDot
+              isOnline
+              onlineDotClassName="w-3 h-3 -bottom-0.5 -right-0.5"
+            />
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-white truncate">
@@ -9401,7 +9674,7 @@ export default function App() {
             </span>
             <span className="text-xs text-zinc-500">·</span>
             <span className="text-[11px] font-semibold text-zinc-400 truncate">
-              WATCH + MATCH + CHAT + CREATE + EARN
+              WATCH • CONNECT • CHAT • CREATE • EARN
             </span>
           </div>
 
@@ -9566,10 +9839,10 @@ export default function App() {
                   liveHostUid={liveBroadcast.hostUid}
                   liveHostHandle={liveBroadcast.hostHandle}
                   liveHostInitials={liveBroadcast.hostInitials}
-                  liveHostVerified={Boolean(
-                    liveBroadcast.hostVerified ||
-                      isOfficialVybeAccount({ uid: liveBroadcast.hostUid })
-                  )}
+                  liveHostVerified={isOfficialVybeAccount({
+                    uid: liveBroadcast.hostUid,
+                    handle: liveBroadcast.hostHandle,
+                  })}
                   liveTitle={liveBroadcast.title}
                   liveCategory={liveBroadcast.category}
                   liveAllowGifts={liveBroadcast.allowGifts}
@@ -9657,6 +9930,24 @@ export default function App() {
                   getAuthToken={getAuthToken}
                   onOpenPremium={() => setActiveSection('premium')}
                   onNavigateSection={setActiveSection}
+                  newVybesCount={pendingNewPosts.length}
+                  onRefreshNewVybes={() => {
+                    if (pendingNewPosts.length === 0) return;
+                    const incoming = pendingNewPosts;
+                    setPendingNewPosts([]);
+                    feedScrollTopRef.current = 0;
+                    setPosts((prev) => {
+                      const existingIds = new Set(prev.map((p) => p.id));
+                      return [...incoming.filter((p) => !existingIds.has(p.id)), ...prev];
+                    });
+                    if (incoming[0]?.id) {
+                      setActivePostId(incoming[0].id);
+                    }
+                  }}
+                  savedScrollTop={feedScrollTopRef.current}
+                  onScrollPositionChange={(scrollTop) => {
+                    feedScrollTopRef.current = scrollTop;
+                  }}
                 />
               </div>
             </div>
@@ -9969,6 +10260,7 @@ export default function App() {
               }}
               onDeletePost={(postId) => void handleDeletePost(postId)}
               onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
+              onUploadCover={(file) => void handleUploadProfileCover(file)}
             />
           )}
 
@@ -9990,10 +10282,14 @@ export default function App() {
                   handle: target.handle,
                   name: target.name,
                   avatarUrl: target.avatarUrl || viewedCreator?.avatarUrl,
-                  verified: Boolean(target.verified || viewedCreator?.verified),
-                  isOfficialAccount: Boolean(
-                    resolvedUid && isOfficialVybeAccount({ uid: resolvedUid })
-                  ),
+                  verified: isOfficialVybeAccount({
+                    uid: resolvedUid,
+                    handle: target.handle,
+                  }),
+                  isOfficialAccount: isOfficialVybeAccount({
+                    uid: resolvedUid,
+                    handle: target.handle,
+                  }),
                 });
               }}
               onSendGift={(handle) => {
@@ -10596,7 +10892,7 @@ export default function App() {
             hostUid: user.uid,
             hostHandle: user.handle,
             hostInitials,
-            hostVerified: Boolean(user.verified || isHostOfficial),
+            hostVerified: isHostOfficial,
             isOfficialAccount: isHostOfficial,
             title,
             category: cat,
@@ -10695,21 +10991,65 @@ export default function App() {
           }
           let nextAvatarUrl = user.avatarUrl;
           let nextCoverUrl = payload.coverRemoved ? undefined : user.coverUrl;
+          const authToken = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
           if (payload.avatarFile) {
             try {
-              nextAvatarUrl = await encodeAvatarFileToDataUrl(payload.avatarFile);
-              saveProfileAvatar(fbUser?.uid || user.uid || 'guest-preview', nextAvatarUrl);
+              const upAvatar = await uploadMediaWithFallback({
+                file: payload.avatarFile,
+                folder: 'avatars',
+                uid: fbUser?.uid ?? null,
+                fileName: payload.avatarFile.name || 'avatar.jpg',
+                authToken,
+                visibility: 'public',
+                compressImage: true,
+              });
+              if (upAvatar.url) {
+                nextAvatarUrl = upAvatar.url;
+                saveProfileAvatar(fbUser?.uid || user.uid || 'guest-preview', nextAvatarUrl);
+              }
             } catch {
-              // ignore avatar encode error
+              try {
+                nextAvatarUrl = await encodeAvatarFileToDataUrl(payload.avatarFile);
+                saveProfileAvatar(fbUser?.uid || user.uid || 'guest-preview', nextAvatarUrl);
+              } catch {
+                // ignore avatar encode error
+              }
             }
           }
           if (payload.coverFile) {
             try {
-              nextCoverUrl = await encodeAvatarFileToDataUrl(payload.coverFile);
+              const upCover = await uploadMediaWithFallback({
+                file: payload.coverFile,
+                folder: 'covers',
+                uid: fbUser?.uid ?? null,
+                fileName: payload.coverFile.name || 'cover.jpg',
+                authToken,
+                visibility: 'public',
+                compressImage: true,
+              });
+              if (upCover.url) {
+                nextCoverUrl = upCover.url;
+              }
             } catch {
-              // ignore cover encode error
+              try {
+                nextCoverUrl = await encodeAvatarFileToDataUrl(payload.coverFile);
+              } catch {
+                // ignore cover encode error
+              }
             }
           }
+          const persistentAvatarUrl =
+            nextAvatarUrl && !nextAvatarUrl.startsWith('data:') && !nextAvatarUrl.startsWith('blob:')
+              ? nextAvatarUrl
+              : undefined;
+          const persistentCoverUrl =
+            nextCoverUrl && !nextCoverUrl.startsWith('data:') && !nextCoverUrl.startsWith('blob:')
+              ? nextCoverUrl
+              : undefined;
+          const displayAvatarUrl = persistentAvatarUrl
+            ? `${persistentAvatarUrl}${persistentAvatarUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
+            : nextAvatarUrl;
+
           setUser((prev) => ({
             ...prev,
             name: nextName,
@@ -10719,7 +11059,7 @@ export default function App() {
             websiteUrl: payload.websiteUrl,
             socialLink: payload.socialLink,
             interests: payload.interests,
-            avatarUrl: nextAvatarUrl,
+            avatarUrl: displayAvatarUrl,
             coverUrl: nextCoverUrl,
           }));
           setPosts((prev) =>
@@ -10729,11 +11069,17 @@ export default function App() {
                     ...p,
                     authorName: nextName,
                     handle: nextHandle,
-                    authorAvatarUrl: nextAvatarUrl,
+                    authorAvatarUrl: displayAvatarUrl,
                   }
                 : p
             )
           );
+          if (displayAvatarUrl) {
+            notifyAvatarUpdated(
+              { uid: fbUser?.uid || user.uid, handle: nextHandle },
+              persistentAvatarUrl || displayAvatarUrl
+            );
+          }
           setEditProfileOpen(false);
           showToast('Profile updated!', '✨');
           if (fbUser) {
@@ -10743,9 +11089,11 @@ export default function App() {
               bio: payload.bio,
               interests: payload.interests,
               avatarInitials: getInitials(nextName),
+              ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
+              ...(persistentCoverUrl ? { coverUrl: persistentCoverUrl } : {}),
             });
             try {
-              const token = await fbUser.getIdToken();
+              const token = authToken || (await fbUser.getIdToken());
               const syncRes = await fetch('/api/economy/profile-sync', {
                 method: 'POST',
                 headers: {
@@ -10758,7 +11106,8 @@ export default function App() {
                   displayName: nextName,
                   bio: payload.bio,
                   interests: payload.interests,
-                  avatarUrl: nextAvatarUrl,
+                  ...(persistentAvatarUrl ? { avatarUrl: persistentAvatarUrl } : {}),
+                  ...(persistentCoverUrl ? { coverUrl: persistentCoverUrl } : {}),
                 }),
               });
               if (syncRes.ok) {
@@ -10975,6 +11324,54 @@ export default function App() {
           }}
           onSignOutFallback={() => void handleSignOut()}
         />
+      )}
+
+      {exitConfirmOpen && (
+        <div
+          className="fixed inset-0 z-[110] bg-black/80 backdrop-blur-sm flex items-center justify-center p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Exit Vybe Connect"
+        >
+          <div className="w-full max-w-sm bg-surface border border-white/15 rounded-3xl p-6 shadow-2xl space-y-4 text-center animate-slide-up">
+            <h3 className="font-display font-extrabold text-lg text-white">
+              Do you want to exit Vybe Connect?
+            </h3>
+            <p className="text-xs text-zinc-400">
+              Press Stay to keep browsing the feed, or Exit App to leave.
+            </p>
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setExitConfirmOpen(false);
+                  try {
+                    window.history.pushState({ vybeGuard: true }, '', window.location.href);
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-vybeCyan text-[#050507] text-xs font-extrabold hover:brightness-110 cursor-pointer"
+              >
+                Stay
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExitConfirmOpen(false);
+                  try {
+                    window.history.go(-2);
+                  } catch {
+                    window.history.back();
+                  }
+                }}
+                className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-zinc-200 cursor-pointer"
+              >
+                Exit App
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

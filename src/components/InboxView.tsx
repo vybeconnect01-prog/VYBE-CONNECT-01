@@ -41,6 +41,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
@@ -59,8 +60,14 @@ import { CREATOR_MEDIA } from '../assets/creatorMedia';
 import {
   classifyChatAttachment,
   formatFileSize,
+  isAudioFileNameOrMime,
   uploadMediaWithFallback,
 } from '../lib/mediaUpload';
+import {
+  claimAudioFocus,
+  getPersistedVolume,
+  releaseAudioFocus,
+} from '../lib/mediaPlaybackManager';
 import {
   computeSharedSafetyNumber,
   decryptDmBinaryAttachment,
@@ -235,20 +242,35 @@ function ResolvedMediaContent({
     getAuthToken,
   });
 
-  if (msg.messageType === 'voice') {
+  const isAudioAttachment =
+    msg.messageType === 'voice' ||
+    (msg.messageType === 'file' && isAudioFileNameOrMime(msg.mimeType, msg.fileName || msg.text));
+
+  const isVideoAttachment =
+    msg.messageType === 'video' ||
+    (msg.messageType === 'file' &&
+      (String(msg.mimeType || '').toLowerCase().startsWith('video/') ||
+        /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(msg.fileName || msg.text || '')));
+
+  if (isAudioAttachment) {
     if (loading) {
       return (
         <div className="flex items-center gap-2 text-xs opacity-80">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          <span>Decrypting voice note...</span>
+          <span>Decrypting audio...</span>
         </div>
       );
     }
     return (
       <VoiceMessagePlayer
+        messageId={msg.id}
         mediaUrl={resolvedUrl || undefined}
         durationSec={msg.durationSec}
-        fallbackText={error ? 'Encrypted voice note (key unavailable)' : msg.text}
+        fallbackText={
+          error
+            ? 'Encrypted audio (key unavailable)'
+            : msg.fileName || (msg.text !== '[voice]' ? msg.text : 'Voice note')
+        }
         isMe={msg.isMe}
       />
     );
@@ -299,17 +321,27 @@ function ResolvedMediaContent({
     );
   }
 
-  if (msg.messageType === 'video') {
+  if (isVideoAttachment) {
     return (
       <div className="space-y-1.5">
         <video
           src={resolvedUrl}
           controls
           playsInline
+          controlsList="nodownload"
           preload="metadata"
+          onPlay={(e) => {
+            const videoEl = e.currentTarget;
+            videoEl.volume = getPersistedVolume();
+            claimAudioFocus(`chat-video-${msg.id}`, () => {
+              if (!videoEl.paused) videoEl.pause();
+            });
+          }}
+          onPause={() => releaseAudioFocus(`chat-video-${msg.id}`)}
+          onEnded={() => releaseAudioFocus(`chat-video-${msg.id}`)}
           className="rounded-xl max-h-64 w-full bg-black"
         />
-        {msg.text && msg.text !== '[video]' && (
+        {msg.text && msg.text !== '[video]' && msg.text !== msg.fileName && (
           <p className="text-xs leading-snug">{msg.text}</p>
         )}
       </div>
@@ -326,8 +358,6 @@ function ResolvedMediaContent({
     <div className="space-y-1.5">
       <a
         href={resolvedUrl}
-        target="_blank"
-        rel="noopener noreferrer"
         download={msg.fileName || 'attachment'}
         className={`flex items-center gap-2.5 p-2 rounded-xl transition ${
           msg.isMe
@@ -362,11 +392,13 @@ function formatDurationClock(sec?: number): string {
 }
 
 function VoiceMessagePlayer({
+  messageId,
   mediaUrl,
   durationSec,
   fallbackText,
   isMe,
 }: {
+  messageId: string;
   mediaUrl?: string;
   durationSec?: number;
   fallbackText: string;
@@ -379,6 +411,7 @@ function VoiceMessagePlayer({
   const [audioFailed, setAudioFailed] = useState(false);
 
   const safeUrl = getSafeMediaHref(mediaUrl);
+  const focusId = `chat-voice-${messageId}`;
 
   useEffect(() => {
     setTotal(durationSec ?? 0);
@@ -396,10 +429,12 @@ function VoiceMessagePlayer({
     const onEnd = () => {
       setPlaying(false);
       setElapsed(0);
+      releaseAudioFocus(focusId);
     };
     const onErr = () => {
       setPlaying(false);
       setAudioFailed(true);
+      releaseAudioFocus(focusId);
     };
     el.addEventListener('timeupdate', onTime);
     el.addEventListener('loadedmetadata', onMeta);
@@ -410,8 +445,9 @@ function VoiceMessagePlayer({
       el.removeEventListener('loadedmetadata', onMeta);
       el.removeEventListener('ended', onEnd);
       el.removeEventListener('error', onErr);
+      releaseAudioFocus(focusId);
     };
-  }, [safeUrl]);
+  }, [safeUrl, focusId]);
 
   const togglePlay = async () => {
     const el = audioRef.current;
@@ -420,13 +456,20 @@ function VoiceMessagePlayer({
       if (playing) {
         el.pause();
         setPlaying(false);
+        releaseAudioFocus(focusId);
       } else {
+        claimAudioFocus(focusId, () => {
+          if (!el.paused) el.pause();
+          setPlaying(false);
+        });
+        el.volume = getPersistedVolume();
         await el.play();
         setPlaying(true);
       }
     } catch {
       setPlaying(false);
       setAudioFailed(true);
+      releaseAudioFocus(focusId);
     }
   };
 
@@ -479,7 +522,7 @@ function VoiceMessagePlayer({
           />
         </div>
         <div className="flex items-center justify-between text-[10px] opacity-85 font-mono tabular-nums">
-          <span>{playing ? formatDurationClock(elapsed) : 'Voice note'}</span>
+          <span>{playing ? formatDurationClock(elapsed) : fallbackText && fallbackText !== '[voice]' ? fallbackText : 'Voice note'}</span>
           <span>{formatDurationClock(total)}</span>
         </div>
       </div>
@@ -534,7 +577,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'Zuri Decks',
     handle: '@zuri_decks',
     avatar: CREATOR_MEDIA.zuriRooftop,
-    verified: true,
+    verified: false,
     slides: [
       {
         id: 'slide-zuri-1',
@@ -552,7 +595,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'DJ Kairo',
     handle: '@dj_kairo_nbo',
     avatar: CREATOR_MEDIA.nairobiSkyline,
-    verified: true,
+    verified: false,
     slides: [
       {
         id: 'slide-kairo-1',
@@ -570,7 +613,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'Tobi Waves',
     handle: '@tobiwaves',
     avatar: CREATOR_MEDIA.tobiStudio,
-    verified: true,
+    verified: false,
     slides: [
       {
         id: 'slide-tobi-1',
@@ -663,7 +706,11 @@ export function InboxView({
   }, [selectedThreadId, onActiveThreadChange]);
 
   useEffect(() => {
-    if (!requestedThreadTarget?.threadId) return;
+    if (!requestedThreadTarget) return;
+    if (!requestedThreadTarget.threadId) {
+      setSelectedThreadId(null);
+      return;
+    }
     setDrawerMode('none');
     setSelectedThreadId(requestedThreadTarget.threadId);
     onMarkThreadRead(requestedThreadTarget.threadId);
@@ -1707,22 +1754,20 @@ export function InboxView({
               </button>
 
               <div className="relative w-10 h-10 rounded-full shrink-0">
-                {activeThread.avatarUrl ? (
-                  <img
-                    src={activeThread.avatarUrl}
-                    alt={activeThread.name}
-                    className="w-full h-full rounded-full object-cover"
-                  />
-                ) : (
+                {activeThread.isGroup && !activeThread.avatarUrl ? (
                   <div className="w-full h-full rounded-full vybe-gradient-bg p-0.5">
                     <div className="w-full h-full rounded-full bg-card flex items-center justify-center text-xs font-bold text-white">
-                      {activeThread.isGroup ? (
-                        <Users className="w-4 h-4 text-vybeCyan" />
-                      ) : (
-                        activeThread.initials
-                      )}
+                      <Users className="w-4 h-4 text-vybeCyan" />
                     </div>
                   </div>
+                ) : (
+                  <UserAvatar
+                    uid={activeThread.peerUid}
+                    handle={activeThread.handle}
+                    name={activeThread.name}
+                    src={activeThread.avatarUrl}
+                    sizeClass="w-10 h-10"
+                  />
                 )}
                 {!activeThread.isGroup && activePresence && (
                   <span
@@ -1750,17 +1795,10 @@ export function InboxView({
                     {activeThread.name}
                   </span>
                   {!activeThread.isGroup &&
-                    (activeThread.verified ||
-                      activeThread.isOfficialAccount ||
-                      isOfficialVybeAccount({ uid: activeThread.peerUid })) && (
-                      <VerifiedBadge
-                        size="sm"
-                        isOfficial={Boolean(
-                          activeThread.isOfficialAccount ||
-                            isOfficialVybeAccount({ uid: activeThread.peerUid })
-                        )}
-                      />
-                    )}
+                    isOfficialVybeAccount({
+                      uid: activeThread.peerUid,
+                      handle: activeThread.handle,
+                    }) && <VerifiedBadge size="sm" isOfficial />}
                 </div>
                 <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate">
                   {!activeThread.isGroup && activePresence && (
@@ -1786,11 +1824,6 @@ export function InboxView({
                   <span className="truncate">
                     {!activeThread.isGroup ? `· ${activeThread.handle}` : activeThread.handle}
                   </span>
-                  {!activeThread.isGroup &&
-                    (activeThread.isOfficialAccount ||
-                      isOfficialVybeAccount({ uid: activeThread.peerUid })) && (
-                      <VerifiedBadge size="xs" isOfficial />
-                    )}
                 </div>
                 <div className="text-[10px] flex items-center gap-1 mt-0.5 truncate">
                   <Lock
@@ -1952,12 +1985,8 @@ export function InboxView({
                       {activeThread.isGroup && !msg.isMe && (
                         <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
                           <span>{msg.sender}</span>
-                          {(msg.senderVerified ||
-                            isOfficialVybeAccount({ uid: msg.senderUid })) && (
-                            <VerifiedBadge
-                              size="xs"
-                              isOfficial={isOfficialVybeAccount({ uid: msg.senderUid })}
-                            />
+                          {isOfficialVybeAccount({ uid: msg.senderUid, handle: msg.sender }) && (
+                            <VerifiedBadge size="xs" isOfficial />
                           )}
                         </div>
                       )}
@@ -3122,20 +3151,18 @@ export function InboxView({
                 <div className="flex items-center gap-3.5 min-w-0">
                   {/* Avatar + Blue/Grey Online Presence Dot */}
                   <div className="relative w-12 h-12 rounded-full shrink-0">
-                    {thread.avatarUrl ? (
-                      <img
-                        src={thread.avatarUrl}
-                        alt={thread.name}
-                        className="w-full h-full rounded-full object-cover"
-                      />
-                    ) : (
+                    {thread.isGroup && !thread.avatarUrl ? (
                       <div className="w-full h-full rounded-full bg-card border border-white/10 flex items-center justify-center text-xs font-bold text-white">
-                        {thread.isGroup ? (
-                          <Users className="w-5 h-5 text-vybeCyan" />
-                        ) : (
-                          thread.initials
-                        )}
+                        <Users className="w-5 h-5 text-vybeCyan" />
                       </div>
+                    ) : (
+                      <UserAvatar
+                        uid={thread.peerUid}
+                        handle={thread.handle}
+                        name={thread.name}
+                        src={thread.avatarUrl}
+                        sizeClass="w-12 h-12"
+                      />
                     )}
                     {!thread.isGroup && (
                       <span
@@ -3170,17 +3197,10 @@ export function InboxView({
                         {thread.name}
                       </span>
                       {!thread.isGroup &&
-                        (thread.verified ||
-                          thread.isOfficialAccount ||
-                          isOfficialVybeAccount({ uid: thread.peerUid })) && (
-                          <VerifiedBadge
-                            size="sm"
-                            isOfficial={Boolean(
-                              thread.isOfficialAccount ||
-                                isOfficialVybeAccount({ uid: thread.peerUid })
-                            )}
-                          />
-                        )}
+                        isOfficialVybeAccount({
+                          uid: thread.peerUid,
+                          handle: thread.handle,
+                        }) && <VerifiedBadge size="sm" isOfficial />}
                       {thread.isGroup && (
                         <span className="text-[10px] text-vybeCyan font-semibold">
                           Group

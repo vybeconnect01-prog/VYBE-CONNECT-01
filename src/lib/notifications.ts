@@ -50,20 +50,28 @@ export async function registerFcmAndSyncToken(
     return { status: permission, token: null };
   }
 
+  let swReg: ServiceWorkerRegistration | undefined;
+  if ('serviceWorker' in navigator) {
+    try {
+      swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
+        scope: '/firebase-cloud-messaging-push-scope',
+      });
+    } catch {
+      swReg = undefined;
+    }
+  }
+
   const vapidKey =
     typeof import.meta !== 'undefined'
       ? String((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_FIREBASE_VAPID_KEY ?? '').trim()
       : '';
 
   if (!vapidKey) {
-    // Browser Notification API is enabled without a Web Push VAPID key.
+    // Browser Notification API + SW click router enabled without Web Push VAPID key.
     return { status: permission, token: null };
   }
 
   try {
-    const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
-      scope: '/firebase-cloud-messaging-push-scope',
-    });
     const messaging = getMessaging(app);
     const fcmToken = await getToken(messaging, {
       vapidKey,
@@ -158,8 +166,10 @@ export function showSystemMessageNotification(params: {
     const notif = new window.Notification(params.title, {
       body: params.body,
       icon: params.icon || '/pwa-192x192.png',
+      badge: '/pwa-96x96.png',
       tag: `vybe-dm-${params.dedupKey}`,
-    });
+      renotify: false,
+    } as NotificationOptions);
     notif.onclick = () => {
       try {
         window.focus();

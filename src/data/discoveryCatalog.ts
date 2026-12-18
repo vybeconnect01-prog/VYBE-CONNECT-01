@@ -55,7 +55,7 @@ export const BASELINE_CREATORS: BaselineCreatorRecord[] = [
     followersCountNum: 128400,
     followersDisplay: '128.4K',
     viewsCountNum: 4800000,
-    verified: true,
+    verified: false,
     isMusicCreator: true,
   },
   {
@@ -72,7 +72,7 @@ export const BASELINE_CREATORS: BaselineCreatorRecord[] = [
     followersCountNum: 94600,
     followersDisplay: '94.6K',
     viewsCountNum: 3600000,
-    verified: true,
+    verified: false,
     isMusicCreator: true,
   },
   {
@@ -89,7 +89,7 @@ export const BASELINE_CREATORS: BaselineCreatorRecord[] = [
     followersCountNum: 71200,
     followersDisplay: '71.2K',
     viewsCountNum: 2900000,
-    verified: true,
+    verified: false,
     isMusicCreator: true,
   },
   {
@@ -123,7 +123,7 @@ export const BASELINE_CREATORS: BaselineCreatorRecord[] = [
     followersCountNum: 24500,
     followersDisplay: '24.5K',
     viewsCountNum: 620000,
-    verified: true,
+    verified: false,
     isMusicCreator: false,
     isNewCreator: true,
   },

@@ -28,6 +28,7 @@ import {
 } from '../types/vybe';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { VerifiedBadge } from './VerifiedBadge';
+import { UserAvatar } from './UserAvatar';
 import { isOfficialVybeAccount } from '../utils/verification';
 
 const FRIEND_CATEGORIES = [
@@ -804,13 +805,8 @@ export function FriendsView({
                 <span className="font-display font-bold text-xs text-white group-hover:text-vybeCyan transition truncate">
                   {person.name}
                 </span>
-                {person.verified && (
-                  <VerifiedBadge
-                    size="xs"
-                    isOfficial={Boolean(
-                      person.isOfficialAccount || isOfficialVybeAccount({ uid: person.uid })
-                    )}
-                  />
+                {isOfficialVybeAccount({ uid: person.uid, handle: person.handle }) && (
+                  <VerifiedBadge size="xs" isOfficial />
                 )}
               </span>
               <span className="text-[11px] font-mono text-vybeCyan truncate">
@@ -1076,13 +1072,8 @@ export function FriendsView({
                                   <span className="text-xs font-bold text-white truncate">
                                     {reqItem.name}
                                   </span>
-                                  {reqItem.verified && (
-                                    <VerifiedBadge
-                                      size="xs"
-                                      isOfficial={Boolean(
-                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
-                                      )}
-                                    />
+                                  {isOfficialVybeAccount({ uid: reqItem.uid, handle: reqItem.handle }) && (
+                                    <VerifiedBadge size="xs" isOfficial />
                                   )}
                                 </div>
                                 <div className="text-[11px] font-mono text-vybeCyan truncate">
@@ -1198,13 +1189,8 @@ export function FriendsView({
                                   <span className="text-xs font-bold text-white truncate">
                                     {reqItem.name}
                                   </span>
-                                  {reqItem.verified && (
-                                    <VerifiedBadge
-                                      size="xs"
-                                      isOfficial={Boolean(
-                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
-                                      )}
-                                    />
+                                  {isOfficialVybeAccount({ uid: reqItem.uid, handle: reqItem.handle }) && (
+                                    <VerifiedBadge size="xs" isOfficial />
                                   )}
                                 </div>
                                 <div className="text-[11px] font-mono text-vybeCyan truncate">
@@ -1269,13 +1255,8 @@ export function FriendsView({
                                   <span className="text-xs font-bold text-white truncate">
                                     {reqItem.name}
                                   </span>
-                                  {reqItem.verified && (
-                                    <VerifiedBadge
-                                      size="xs"
-                                      isOfficial={Boolean(
-                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
-                                      )}
-                                    />
+                                  {isOfficialVybeAccount({ uid: reqItem.uid, handle: reqItem.handle }) && (
+                                    <VerifiedBadge size="xs" isOfficial />
                                   )}
                                 </div>
                                 <div className="text-[11px] font-mono text-zinc-400 truncate">
